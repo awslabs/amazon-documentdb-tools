@@ -2,6 +2,35 @@
 
 All notable changes to metrics_collector.py are documented here.
 
+## [2.7.0] — 2026-11-30
+
+### Added — `--source onp` for self-managed MongoDB without a cloud API
+
+The reserved `--source onp` value now runs. It covers MongoDB on
+on-premises hosts, Kubernetes pods (for example Amazon EKS) and other clouds.
+It reuses the `--source ec2` pipeline without the AWS steps: three preflight
+gates (URI and role, direct reach of each member, `--compat` version), no
+CloudWatch, and the same collStats, index, compression, compat and sizing
+outputs. `onp_members.json` replaces `ec2_instances.json` and records
+`hostInfo` per member.
+
+### Added — `--member-host-map` (onp only)
+
+Member addresses come from the cluster itself. On Kubernetes they are pod DNS
+names that resolve only inside the cluster, so a run through
+`kubectl port-forward` could not reach the shard members. The flag rewrites
+each reported address to the one the host can reach (`from=to,...` or
+`@file.json`). Reports keep the cluster's own names. The compat scan now
+takes a full `host:port` per member instead of assuming port 27017.
+
+### Added — mongod process CPU from `serverStatus`
+
+Each `serverStatus` reading now records `extra_info.user_time_us` and
+`system_time_us` (Linux). The report adds `cpu.process_cores_used` (CPU time
+delta over wall time) and the summary prints it as a separate row. This is
+the only CPU figure for `--source onp`; on `--source ec2` it sits next to
+the CloudWatch total.
+
 ## [2.6.0] — 2026-11-11
 
 Fixes for three open issues, and the `--source ec2` path now produces the

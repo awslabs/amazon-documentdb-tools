@@ -54,7 +54,7 @@ from pathlib import Path
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.6.0"
+__version__ = "2.7.0"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -697,6 +697,36 @@ def _resolve_uri_cluster(uri, cluster_names, cluster_map):
         return None
 
 
+_MEMBER_HOST_MAP = None   # set by --source onp only; None keeps the Atlas/ec2 behaviour
+
+
+def _onp_shard_primary(host_list, shard_name):
+    """Primary of one shard, read with a direct connection to each member in
+    turn through --member-host-map. Falls back to the first listed host."""
+    import pymongo
+    from urllib.parse import urlparse
+    parsed = urlparse((_MONGO_URI or "").replace("mongodb+srv://", "mongodb://"))
+    creds = f"{parsed.username}:{parsed.password}@" if parsed.username else ""
+    params = [q for q in (parsed.query or "").split("&")
+              if q and not q.lower().startswith(("replicaset=", "directconnection="))]
+    last = None
+    for h in host_list:
+        h = h.strip()
+        via = _map_member_address(h if ":" in h else f"{h}:27017", _MEMBER_HOST_MAP)
+        try:
+            c = pymongo.MongoClient(f"mongodb://{creds}{via}/?directConnection=true"
+                                    + "".join("&" + q for q in params), serverSelectionTimeoutMS=5000)
+            primary = c.admin.command("hello").get("primary")
+            c.close()
+            if primary:
+                return primary
+        except Exception as e:
+            last = e
+    if last is not None:
+        print(f"    WARNING: shard {shard_name}: no member answered ({_short_error(last)})")
+    return host_list[0]
+
+
 def _discover_shard_primaries(client):
     """Detect if connected to a sharded cluster and return [(shard_name, primary_host), ...].
     Returns empty list if not sharded or detection fails."""
@@ -718,6 +748,12 @@ def _discover_shard_primaries(client):
                     rs_name = None
                 # Connect to the shard RS and find the primary
                 host_list = hosts.split(",")
+                if _MEMBER_HOST_MAP is not None:
+                    # --source onp: member names may not resolve here. Ask each
+                    # member directly (through the host map) who the primary is;
+                    # TLS follows the URI, it is not forced.
+                    primaries.append((shard_name, _onp_shard_primary(host_list, shard_name)))
+                    continue
                 try:
                     import pymongo
                     # Inherit TLS settings from the original URI
@@ -1919,6 +1955,7 @@ def _observed_window(cluster_metrics, granularity=None):
         "start": first.astimezone(timezone.utc).strftime(fmt_ts),
         "end": last.astimezone(timezone.utc).strftime(fmt_ts),
         "days": round((last - first).total_seconds() / 86400 + step_days, 2),
+        "seconds": round((last - first).total_seconds() + step_days * 86400),
     }
 
 
@@ -1991,7 +2028,8 @@ def generate_report(all_metrics, processes, granularity, period, output_dir, pct
                     "steal": _s(fm("SYSTEM_CPU_STEAL")),
                     "kernel": _s(fm("PROCESS_CPU_KERNEL")),
                     "iowait": _s(fm("SYSTEM_CPU_IOWAIT")),
-                }, total_utilization_pct=_s(fm(_EC2_CPU_METRIC))),
+                }, total_utilization_pct=_s(fm(_EC2_CPU_METRIC)),
+                   process_cores_used=_s(fm(_PROCESS_CPU_CORES_METRIC))),
                 "memory": {
                     "system_used": _s(fm("SYSTEM_MEMORY_USED")),
                     "system_free": _s(fm("SYSTEM_MEMORY_FREE")),
@@ -2200,12 +2238,16 @@ def _generate_sizing_summary_md(report, md_path, pct):
     a(f"**Granularity:** {report.get('granularity')} | **Period requested:** {report.get('period')} | **Percentile:** {pcol}")
     ow = report.get("observed_window")
     if ow:
-        a(f"**Period observed:** {ow.get('days')} days ({ow.get('start')} to {ow.get('end')})")
+        secs = ow.get("seconds")
+        span = (f"{secs / 60:.0f} minutes" if secs is not None and secs < 86400
+                else f"{ow.get('days')} days")
+        a(f"**Period observed:** {span} ({ow.get('start')} to {ow.get('end')})")
         try:
             req_days = _period_days(report.get("period"))
         except Exception:
             req_days = None
-        if req_days and ow.get("days") is not None and ow["days"] < req_days * 0.9:
+        obs_days = secs / 86400 if secs is not None else ow.get("days")
+        if req_days and obs_days is not None and obs_days < req_days * 0.9:
             a(f"**WARNING:** the source returned less history than requested; "
               f"treat this as a {ow['days']}-day sample, not {report.get('period')}.")
     a(f"**Topology:** {len(procs)} nodes ({sum(1 for p in procs if 'PRIMARY' in p['type'])} primary, {len(secondaries)} secondary)")
@@ -2228,8 +2270,12 @@ def _generate_sizing_summary_md(report, md_path, pct):
         if uns:
             reasons = sorted({(m.get("error") or "unknown").rstrip(".") for m in uns})
             a(f"- **Not sampled ({len(uns)} member(s)):** {', '.join(m.get('address') for m in uns)}. "
-              f"Reason: {'; '.join(reasons)}. These nodes are reported from CloudWatch alone; on a sharded "
-              f"cluster, create the same user on each shard to sample them.")
+              f"Reason: {'; '.join(reasons)}. "
+              + ("These nodes have no figures in this report" if report.get("source") == "onp"
+                 else "These nodes are reported from CloudWatch alone")
+              + "; on a sharded cluster, create the same user on each shard to sample them"
+              + (", and pass --member-host-map when member names do not resolve from this host."
+                 if report.get("source") == "onp" else "."))
     a(f"")
 
     # --- 1. CPU ---
@@ -2243,6 +2289,9 @@ def _generate_sizing_summary_md(report, md_path, pct):
         d = cpu.get(key)
         if d:
             a(f"| {label} | {v(d)}% | {vp(d)}% | {v(d,'max')}% |")
+    d = cpu.get("process_cores_used")
+    if d:
+        a(f"| mongod process (cores, serverStatus) | {v(d)} | {vp(d)} | {v(d,'max')} |")
     a(f"")
 
     # --- 2. Memory ---
@@ -3336,8 +3385,9 @@ def _ec2_discover_ec2_instances(ec2_client, private_ips):
     return instances
 
 
-def _ec2_preflight_gate_1(uri):
+def _ec2_preflight_gate_1(uri, total=None):
     """Gate 1: URI reachable + auth valid + topology detected + role sufficient."""
+    _EC2_TOTAL_GATES = total or globals()["_EC2_TOTAL_GATES"]
     with _Timer("ec2_preflight_gate_1"):
         MongoClient, ConnectionFailure, OperationFailure, ServerSelectionTimeoutError = _ec2_import_pymongo()
         client = _ec2_connect_mongo(uri)
@@ -3589,16 +3639,17 @@ def _ec2_preflight_gate_5(instances):
         return region
 
 
-def _ec2_preflight_gate_6(server_version, do_compat):
+def _ec2_preflight_gate_6(server_version, do_compat, gate_num=6, total=None):
     """Gate 6: If --compat requested, verify MongoDB >= 5.0."""
+    _EC2_TOTAL_GATES = total or globals()["_EC2_TOTAL_GATES"]
     with _Timer("ec2_preflight_gate_6"):
         if not do_compat:
-            _ec2_gate_ok(6, _EC2_TOTAL_GATES, "compat scan not requested — skipped")
+            _ec2_gate_ok(gate_num, _EC2_TOTAL_GATES, "compat scan not requested — skipped")
             return
         if server_version is None or server_version[0] < 5:
             version_str = ".".join(str(x) for x in server_version) if server_version else "unknown"
             _ec2_gate_fail(
-                6, _EC2_TOTAL_GATES,
+                gate_num, _EC2_TOTAL_GATES,
                 f"--compat requires MongoDB 5.0+ (detected {version_str}).",
                 remediation=(
                     "The amazon-documentdb-tools compat runner requires MongoDB 5.0+ to\n"
@@ -3607,7 +3658,7 @@ def _ec2_preflight_gate_6(server_version, do_compat):
                     "the automatic compatibility scan."
                 ),
             )
-        _ec2_gate_ok(6, _EC2_TOTAL_GATES,
+        _ec2_gate_ok(gate_num, _EC2_TOTAL_GATES,
             f"MongoDB {'.'.join(str(x) for x in server_version)} — compat scan eligible")
 
 
@@ -3701,6 +3752,105 @@ def _ec2_preflight(args):
     }
 
 
+_ONP_TOTAL_GATES = 3
+
+
+def _onp_host_info(c):
+    """hostInfo fields that describe the host or container a member runs on."""
+    try:
+        hi = c.admin.command("hostInfo")
+    except Exception as e:
+        return {"error": _short_error(e)}
+    sysi, osi = hi.get("system") or {}, hi.get("os") or {}
+    return {k: v for k, v in {
+        "hostname": sysi.get("hostname"),
+        "num_cores": sysi.get("numCores"),
+        "cpu_arch": sysi.get("cpuArch"),
+        "mem_size_mb": sysi.get("memSizeMB"),
+        "mem_limit_mb": sysi.get("memLimitMB"),
+        "os": " ".join(x for x in (osi.get("name"), osi.get("version")) if x) or None,
+    }.items() if v is not None}
+
+
+def _onp_preflight(args):
+    """Preflight for --source onp (self-managed MongoDB, no cloud API).
+
+    Gate 1 is shared with --source ec2 (URI, auth, topology, clusterMonitor).
+    Gate 2 reaches each data-bearing member directly, through
+    --member-host-map when member names do not resolve from this host (for
+    example Kubernetes pod DNS names seen from a bastion with port-forward).
+    Gate 3 is the --compat version check.
+    """
+    print(f"\n{'='*60}")
+    print(f"Preflight: --source onp ({_ONP_TOTAL_GATES} gates)")
+    print(f"{'='*60}\n")
+    out = args.output or f"metrics-collector-{datetime.now().strftime('%Y%m%d-%H%M')}"
+    Path(out).mkdir(parents=True, exist_ok=True)
+    _init_log(Path(out) / args.cluster)
+    _log(f"metrics_collector.py {__version__} --source onp preflight starting")
+
+    try:
+        host_map = _parse_member_host_map(getattr(args, "member_host_map", None))
+    except (OSError, ValueError) as e:
+        _ec2_gate_fail(2, _ONP_TOTAL_GATES, f"--member-host-map: {e}")
+
+    client, topology, version = _ec2_preflight_gate_1(args.uri, total=_ONP_TOTAL_GATES)
+
+    with _Timer("onp_preflight_gate_2"):
+        addresses = _ec2_member_addresses(client, topology)
+        if not addresses:
+            _ec2_gate_fail(2, _ONP_TOTAL_GATES,
+                f"Could not list data-bearing members for topology '{topology}'.",
+                remediation=("Replica set: the user needs clusterMonitor (replSetGetStatus).\n"
+                             "Sharded: point --uri at a mongos; the tool reads config.shards."))
+        found = _ec2_member_clients(args.uri, addresses, topology, host_map=host_map, source="onp")
+        host_info = {}
+        for m in found:
+            if m.get("client"):
+                host_info[m["address"]] = _onp_host_info(m["client"])
+                m["client"].close()
+        reached = [m for m in found if m.get("client")]
+        report = [{k: v for k, v in m.items() if k != "client"} for m in found]
+        unmapped = [m["address"] for m in found if not m.get("client") and "connected_via" not in m]
+        if not reached:
+            print(f"  [2/{_ONP_TOTAL_GATES}] WARNING: no member reachable directly "
+                  f"({len(found)} tried). The run continues with the "
+                  f"{'mongos' if topology == 'sharded' else 'URI'} view only; per-node cache "
+                  f"and CPU figures will be missing.")
+        else:
+            _ec2_gate_ok(2, _ONP_TOTAL_GATES,
+                f"{len(reached)}/{len(found)} member(s) reachable directly"
+                + (f" ({len(host_map)} host-map entr{'y' if len(host_map) == 1 else 'ies'})" if host_map else ""))
+        for m in report:
+            if "error" in m:
+                print(f"         not reached: {m['address']}"
+                      + (f" via {m['connected_via']}" if m.get("connected_via") else "")
+                      + f" -- {m['error']}")
+        if unmapped and any("error" in m for m in report):
+            print(f"         Hint: if these names do not resolve here (e.g. Kubernetes pod DNS),")
+            print(f"         port-forward each member and pass --member-host-map host:port=127.0.0.1:<port>,...")
+            print(f"         If they resolve but authentication fails on a sharded cluster, create the")
+            print(f"         same user on each shard (users created through mongos exist only there).")
+
+    _ec2_preflight_gate_6(version, args.compat, gate_num=3, total=_ONP_TOTAL_GATES)
+
+    print(f"\n{'='*60}")
+    print(f"Preflight: all {_ONP_TOTAL_GATES} gates passed")
+    print(f"{'='*60}\n")
+    return {
+        "source": "onp",
+        "client": client,
+        "topology": topology,
+        "version": version,
+        "hostnames": [],
+        "member_addresses": addresses,
+        "member_report": report,
+        "host_info": host_info,
+        "host_map": host_map,
+        "output_dir": out,
+    }
+
+
 # =============================================================================
 # SOURCE: EC2 — collection pipeline (v2.1.0 consolidation, step 5)
 #
@@ -3779,6 +3929,7 @@ def _ec2_collect_mongo_sampling(client, samples=1, members=None):
                 "resident_mb": ss.get("mem", {}).get("resident", 0),
                 "virtual_mb": ss.get("mem", {}).get("virtual", 0),
             },
+            "cpu_time_us": _process_cpu_time_us(ss),
         }
 
     def _delta(snap_a, snap_b, interval):
@@ -3872,7 +4023,35 @@ def _ec2_server_snapshot(ss):
         },
         "mem": {"resident_mb": (ss.get("mem") or {}).get("resident", 0),
                 "virtual_mb": (ss.get("mem") or {}).get("virtual", 0)},
+        "cpu_time_us": _process_cpu_time_us(ss),
     }
+
+
+def _process_cpu_time_us(ss):
+    """mongod user + system CPU time in microseconds from serverStatus
+    extra_info (Linux only; None elsewhere or when the fields are absent)."""
+    ei = ss.get("extra_info") or {}
+    u, k = ei.get("user_time_us"), ei.get("system_time_us")
+    if u is None or k is None:
+        return None
+    return {"user": int(u), "system": int(k)}
+
+
+def _process_cpu_cores(snap_a, snap_b):
+    """Average CPU cores the mongod process used between two readings:
+    (user + system CPU time delta) / wall-clock delta. None when either
+    reading lacks the counters or the process restarted in between."""
+    a, b = snap_a.get("cpu_time_us"), snap_b.get("cpu_time_us")
+    if not a or not b:
+        return None
+    try:
+        wall = (datetime.fromisoformat(snap_b["ts"]) - datetime.fromisoformat(snap_a["ts"])).total_seconds()
+    except (KeyError, ValueError, TypeError):
+        return None
+    used = (b["user"] - a["user"]) + (b["system"] - a["system"])
+    if wall <= 0 or used < 0:
+        return None
+    return round(used / 1e6 / wall, 3)
 
 
 def _ec2_replication_lag(client):
@@ -3892,6 +4071,53 @@ def _ec2_replication_lag(client):
         if od and m.get("stateStr") in ("PRIMARY", "SECONDARY"):
             out[m.get("name")] = max(0.0, (prim["optimeDate"] - od).total_seconds())
     return out
+
+
+def _parse_member_host_map(spec):
+    """Parse --member-host-map into {from: to}.
+
+    ``spec`` is ``from=to[,from=to...]`` or ``@path`` to a JSON object. A key
+    is ``host:port`` (exact) or a bare ``host`` (any port). A value is
+    ``host:port`` or a bare ``host`` (keeps the original port).
+    """
+    if not spec:
+        return {}
+    if spec.startswith("@"):
+        with open(spec[1:]) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("--member-host-map @file must hold a JSON object {from: to}")
+        pairs = data.items()
+    else:
+        pairs = []
+        for item in spec.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError(f"--member-host-map entry {item!r} is not from=to")
+            k, v = item.split("=", 1)
+            pairs.append((k, v))
+    out = {}
+    for k, v in pairs:
+        k, v = str(k).strip(), str(v).strip()
+        if not k or not v:
+            raise ValueError(f"--member-host-map entry {k!r}={v!r} has an empty side")
+        out[k] = v
+    return out
+
+
+def _map_member_address(addr, host_map):
+    """Rewrite one ``host:port`` through the host map. Unmapped -> unchanged."""
+    if not host_map:
+        return addr
+    if addr in host_map:
+        return host_map[addr]
+    host, _, port = addr.rpartition(":")
+    if host in host_map:
+        to = host_map[host]
+        return to if ":" in to else f"{to}:{port}"
+    return addr
 
 
 def _ec2_member_addresses(client, topology):
@@ -3915,7 +4141,7 @@ def _ec2_member_addresses(client, topology):
     return [a if ":" in a else f"{a}:27017" for a in addrs]
 
 
-def _ec2_member_clients(uri, addresses, topology="replicaset"):
+def _ec2_member_clients(uri, addresses, topology="replicaset", host_map=None, source="ec2"):
     """One direct connection per member, reusing the URI's credentials and
     options. Members that cannot be reached or authenticated are returned with
     ``client: None`` and a reason, never silently dropped. On a sharded
@@ -3931,10 +4157,11 @@ def _ec2_member_clients(uri, addresses, topology="replicaset"):
         params.append("tls=true")  # SRV implies TLS; a plain URI must say so
     out = []
     for addr in addresses:
-        node_uri = f"mongodb://{creds}{addr}/?directConnection=true" + "".join("&" + q for q in params)
+        via = _map_member_address(addr, host_map)
+        node_uri = f"mongodb://{creds}{via}/?directConnection=true" + "".join("&" + q for q in params)
         try:
             c = pymongo.MongoClient(node_uri, serverSelectionTimeoutMS=10000,
-                                    appname=f"metrics_collector/{__version__} (source=ec2,member)")
+                                    appname=f"metrics_collector/{__version__} (source={source},member)")
             hello = c.admin.command("hello")
             if hello.get("isWritablePrimary") or hello.get("ismaster"):
                 kind = "PRIMARY"
@@ -3945,11 +4172,17 @@ def _ec2_member_clients(uri, addresses, topology="replicaset"):
                 continue  # arbiters and hidden non-data members carry no workload
             prefix = "SHARD" if topology == "sharded" else "REPLICA"
             c.admin.command("serverStatus")  # proves the user can read it here
-            out.append({"address": addr, "type": f"{prefix}_{kind}", "client": c})
+            rec = {"address": addr, "type": f"{prefix}_{kind}", "client": c}
+            if via != addr:
+                rec["connected_via"] = via
+            out.append(rec)
         except Exception as e:
-            _log(f"direct connection to member {addr} failed: {e}", "warning")
-            out.append({"address": addr, "type": "SHARD_MEMBER" if topology == "sharded" else "UNKNOWN",
-                        "client": None, "error": _short_error(e)})
+            _log(f"direct connection to member {addr} (via {via}) failed: {e}", "warning")
+            rec = {"address": addr, "type": "SHARD_MEMBER" if topology == "sharded" else "UNKNOWN",
+                   "client": None, "error": _short_error(e)}
+            if via != addr:
+                rec["connected_via"] = via
+            out.append(rec)
     return out
 
 
@@ -3977,6 +4210,9 @@ def _ec2_db_totals(client):
 
 
 _EC2_CPU_METRIC = "EC2_CPU_UTILIZATION"
+# Not an Atlas metric name: cores the mongod process used, from extra_info
+# CPU-time deltas between serverStatus readings (self-managed sources).
+_PROCESS_CPU_CORES_METRIC = "PROCESS_CPU_CORES_USED"
 
 
 def _with_optional(d, **optional):
@@ -4051,6 +4287,8 @@ def _ec2_server_measurements(snapshots, deltas, db_totals):
                          ("getmore", "OPCOUNTER_GETMORE")):
             out.append(_measurement(name, zip(ts, [d.get(f"{op}_per_sec") for d in deltas])))
     if snapshots:
+        cores = [(b["ts"], _process_cpu_cores(a, b)) for a, b in zip(snapshots, snapshots[1:])]
+        out.append(_measurement(_PROCESS_CPU_CORES_METRIC, cores))
         out.append(_measurement("CONNECTIONS", [(sn["ts"], sn["connections"].get("current")) for sn in snapshots]))
         out.append(_measurement("MEMORY_RESIDENT", [(sn["ts"], sn["mem"].get("resident_mb")) for sn in snapshots]))
         out.append(_measurement("MEMORY_VIRTUAL", [(sn["ts"], sn["mem"].get("virtual_mb")) for sn in snapshots]))
@@ -4106,6 +4344,8 @@ def _ec2_build_report_inputs(cluster, ctx, cw, sampling, db_totals, unsampled=No
         processes.append({"hostname": host, "port": int(port or 27017), "typeName": m["type"]})
 
     snaps = (sampling or {}).get("snapshots") or []
+    if ctx.get("source") == "onp":
+        return all_metrics, processes, _onp_report_extra(snaps, unsampled, ctx)
     extra = {
         "source": "ec2",
         "metric_sources": {
@@ -4140,6 +4380,63 @@ def _ec2_build_report_inputs(cluster, ctx, cw, sampling, db_totals, unsampled=No
     return all_metrics, processes, extra
 
 
+def _onp_report_extra(snaps, unsampled, ctx):
+    """Provenance block for --source onp: every figure comes from the
+    database itself; there is no host-metric series."""
+    extra = {
+        "source": "onp",
+        "metric_sources": {
+            "CPU": {
+                "source": "serverStatus extra_info user_time_us + system_time_us on each member",
+                "readings": len(snaps),
+                "detail": ("cores the mongod process used between readings (CPU time delta / wall "
+                           "time), Linux only. Excludes other processes on the host or pod, and "
+                           "covers only the --samples window; no multi-day history."),
+            },
+            "Operations, connections, memory, replication lag": {
+                "source": "serverStatus / replSetGetStatus on each member",
+                "readings": len(snaps),
+                "start": snaps[0]["ts"] if snaps else None, "end": snaps[-1]["ts"] if snaps else None,
+                "detail": (f"{len(snaps)} serverStatus readings per member, "
+                           f"{_EC2_DELTA_INTERVAL_SECONDS}s apart ({max(len(snaps) - 1, 0)} delta(s)); "
+                           "a short sample, not a multi-day percentile. Raise --samples for variance."),
+            },
+            "Disk I/O": {
+                "source": "none",
+                "detail": "no host-metric source for --source onp; disk IOPS and latency are not collected.",
+            },
+            "Storage": {
+                "source": "dbStats summed over user databases",
+                "detail": "dbStats at collection time, summed over user databases.",
+            },
+        },
+    }
+    if unsampled:
+        extra["unsampled_members"] = [{"address": u["address"], "error": u.get("error")} for u in unsampled]
+    return extra
+
+
+def _onp_cluster_profile(ctx):
+    hosts = ctx.get("host_info") or {}
+    cores = sorted({h.get("num_cores") for h in hosts.values() if h.get("num_cores")})
+    limits = sorted({h.get("mem_limit_mb") for h in hosts.values() if h.get("mem_limit_mb")})
+    size = None
+    if cores:
+        size = f"host {'/'.join(str(c) for c in cores)} cores"
+        if limits:
+            size += f", mongod memory limit {'/'.join(str(m) for m in limits)} MB"
+        size += " (hostInfo; a container CPU limit is not visible)"
+    return {
+        "cluster_type": {"replicaset": "REPLICASET", "sharded": "SHARDED"}.get(ctx.get("topology"),
+                                                                              (ctx.get("topology") or "").upper()),
+        "instance_size": size,
+        "region_name": None,
+        "electable_node_count": len(hosts) or None,
+        "mongodb_version": ".".join(str(x) for x in ctx.get("version") or []) or None,
+        "source": "onp_hostinfo",
+    }
+
+
 def _ec2_cluster_profile(ctx):
     types = sorted({i.get("instance_type") for i in ctx.get("instances") or [] if i.get("instance_type")})
     return {
@@ -4167,6 +4464,23 @@ def _ec2_stamp_sampled_cache(cluster_dir, sampling, sampled_from=None):
     snaps = (sampling or {}).get("snapshots") or []
     readings = [sn.get("wt_cache", {}).get("bytes_currently_in_cache") or 0 for sn in snaps]
     readings = [r for r in readings if r > 0]
+    per_node = {}
+    if not readings:
+        # Sharded: the main client is a mongos, which has no storage engine.
+        # Take the readings of each directly sampled data-bearing member.
+        for m in (sampling or {}).get("members") or []:
+            r = [sn.get("wt_cache", {}).get("bytes_currently_in_cache") or 0 for sn in m.get("snapshots") or []]
+            r = [x for x in r if x > 0]
+            if r:
+                per_node[m["address"]] = {
+                    "gb": round(max(r) / 1e9, 3),
+                    "configured_gb": round(max((sn.get("wt_cache", {}).get("maximum_bytes_configured") or 0)
+                                               for sn in m["snapshots"]) / 1e9, 3) or None,
+                    "type": m.get("type")}
+        if per_node:
+            readings = [int(v["gb"] * 1e9) for v in per_node.values()]
+            snaps = next(m["snapshots"] for m in sampling["members"] if m["address"] in per_node)
+            sampled_from = "per-member (max across data-bearing members)"
     if not path.exists() or not readings:
         _log("no WiredTiger cache readings to stamp into collstats.json", "warning")
         return None
@@ -4176,6 +4490,8 @@ def _ec2_stamp_sampled_cache(cluster_dir, sampling, sampled_from=None):
         return None
     configured = max((sn.get("wt_cache", {}).get("maximum_bytes_configured") or 0) for sn in snaps)
     data["cache_sampled_gb"] = round(max(readings) / 1e9, 3)
+    if per_node:
+        configured = 0  # per-node values below; one node's setting is not the cluster's
     data["cache_sampled_gb_source"] = {
         "metric": "serverStatus wiredTiger.cache 'bytes currently in the cache'",
         "statistic": "max of instantaneous readings",
@@ -4189,6 +4505,11 @@ def _ec2_stamp_sampled_cache(cluster_dir, sampling, sampled_from=None):
         "note": ("Instantaneous readings over the --samples span, not a windowed percentile. "
                  "Not interchangeable with cache_used_gb from the Atlas path."),
     }
+    if per_node:
+        data["cache_sampled_gb_source"]["per_node"] = per_node
+        data["cache_sampled_gb_source"]["statistic"] = "max over members of each member's max reading"
+        data["cache_sampled_gb_source"]["readings"] = len(snaps)  # per member
+        data["cache_sampled_gb_source"]["nodes"] = len(per_node)
     with open(path, "w") as f:
         json.dump(data, f, indent=2, default=str)
     return data["cache_sampled_gb"]
@@ -4913,7 +5234,9 @@ def _ec2_run_compat_scan(uri, output_dir, cluster_name, hostnames, primary_host=
             node_uris.append(("mongos", uri))
             primary_host = "mongos"
         for host in hostnames:
-            node_uri = f"mongodb://{creds_part}{host}:27017/?directConnection=true{query_part}"
+            # onp passes host:port already mapped through --member-host-map
+            hp = host if ":" in host else f"{host}:27017"
+            node_uri = f"mongodb://{creds_part}{hp}/?directConnection=true{query_part}"
             node_uris.append((host, node_uri))
 
         cdir = Path(output_dir)
@@ -5077,8 +5400,23 @@ def _ec2_collect_pipeline(args, ctx):
 
     client = ctx["client"]
 
+    onp = ctx.get("source") == "onp"
+    host_map = ctx.get("host_map") or {}
+    global _MEMBER_HOST_MAP
+    _MEMBER_HOST_MAP = host_map if onp else None
+
     # 1. Instances metadata + preflight context (write first — always safe)
-    with open(cluster_dir / "ec2_instances.json", "w") as f:
+    if onp:
+        with open(cluster_dir / "onp_members.json", "w") as f:
+            json.dump({
+                "topology": ctx["topology"],
+                "server_version": ".".join(str(x) for x in ctx["version"]),
+                "member_host_map": host_map,
+                "members": ctx.get("member_report") or [],
+                "host_info": ctx.get("host_info") or {},
+            }, f, indent=2, default=str)
+    else:
+      with open(cluster_dir / "ec2_instances.json", "w") as f:
         json.dump({
             "aws_account": ctx["aws_account"],
             "aws_region": ctx["aws_region"],
@@ -5093,8 +5431,16 @@ def _ec2_collect_pipeline(args, ctx):
     samples = getattr(args, "samples", 1)
     members, unsampled = [], []
     with _Step("connect to each member for per-node sampling"):
-        found = _ec2_member_clients(args.uri, _ec2_member_addresses(client, ctx["topology"]),
-                                    ctx["topology"])
+        if onp:
+            # Gate 2 already tried every member: reconnect only to the ones it
+            # reached, and carry its error for the rest (no second timeout).
+            rep = ctx.get("member_report") or []
+            ok_addrs = [m["address"] for m in rep if "error" not in m]
+            found = _ec2_member_clients(args.uri, ok_addrs, ctx["topology"], host_map=host_map,
+                                        source="onp") + [m for m in rep if "error" in m]
+        else:
+            found = _ec2_member_clients(args.uri, _ec2_member_addresses(client, ctx["topology"]),
+                                        ctx["topology"])
         members = [m for m in found if m.get("client")]
         unsampled = [m for m in found if not m.get("client")]
         _log(f"per-member sampling: {len(members)} reachable, {len(unsampled)} not")
@@ -5115,7 +5461,10 @@ def _ec2_collect_pipeline(args, ctx):
     cw, cs, all_metrics = {}, None, {}
 
     # 3. CloudWatch pull (14 days of EC2 + EBS metrics for all instances)
-    with _Step(f"pull_cloudwatch {_EC2_CLOUDWATCH_DAYS_DEFAULT} days"):
+    if onp:
+        _log("--source onp: no host-metric source; CloudWatch step skipped")
+    else:
+      with _Step(f"pull_cloudwatch {_EC2_CLOUDWATCH_DAYS_DEFAULT} days"):
         cw = _ec2_pull_cloudwatch(ctx["cw_client"], ctx["instances"],
                                    days=_EC2_CLOUDWATCH_DAYS_DEFAULT)
         with open(cluster_dir / "cloudwatch.json", "w") as f:
@@ -5162,11 +5511,18 @@ def _ec2_collect_pipeline(args, ctx):
             args.cluster, ctx, cw, sampling, _ec2_db_totals(client), unsampled)
         if cache_sampled:
             extra["cache_sampled"] = cache_sampled
-        _CLUSTER_PROFILE = _ec2_cluster_profile(ctx)
-        days = _EC2_CLOUDWATCH_DAYS_DEFAULT
-        generate_report(all_metrics, procs, f"PT{cw.get('period_seconds', 300) // 60}M", f"P{days}D",
-                        output_dir, args.percentile, label=f"{days}d",
-                        collstats={args.cluster: cs or []}, report_extra=extra)
+        if onp:
+            _CLUSTER_PROFILE = _onp_cluster_profile(ctx)
+            span_min = max(1, samples * _EC2_DELTA_INTERVAL_SECONDS // 60)
+            generate_report(all_metrics, procs, f"PT{_EC2_DELTA_INTERVAL_SECONDS // 60}M", f"PT{span_min}M",
+                            output_dir, args.percentile, label=f"{span_min}m",
+                            collstats={args.cluster: cs or []}, report_extra=extra)
+        else:
+            _CLUSTER_PROFILE = _ec2_cluster_profile(ctx)
+            days = _EC2_CLOUDWATCH_DAYS_DEFAULT
+            generate_report(all_metrics, procs, f"PT{cw.get('period_seconds', 300) // 60}M", f"P{days}D",
+                            output_dir, args.percentile, label=f"{days}d",
+                            collstats={args.cluster: cs or []}, report_extra=extra)
     with _Step("generate_sizing_csv"):
         generate_sizing_csv(args.uri, {args.cluster: cs or []}, all_metrics, args.percentile, output_dir)
 
@@ -5180,8 +5536,10 @@ def _ec2_collect_pipeline(args, ctx):
     if args.compat:
         with _Step("compat scan (compat-tool default version) via amazon-documentdb-tools"):
             _primary = (sampling.get("sampled_from") or "").rpartition(":")[0] or None
+            _hosts = ([_map_member_address(a, host_map) for a in ctx.get("member_addresses") or []]
+                      if onp else ctx["hostnames"])
             _ec2_run_compat_scan(args.uri, str(cluster_dir), args.cluster,
-                                  ctx["hostnames"], primary_host=_primary, topology=ctx["topology"])
+                                  _hosts, primary_host=_primary, topology=ctx["topology"])
 
         with _Step("index compat scan via amazon-documentdb-tools index-tool"):
             _run_index_compat_scan(args.uri, str(cluster_dir))
@@ -5191,14 +5549,19 @@ def _ec2_collect_pipeline(args, ctx):
         zip_info = _ec2_write_output_zip(str(cluster_dir), args.cluster)
 
     print(f"\n{'='*60}")
-    print(f"--source ec2 collection complete")
+    print(f"--source {'onp' if onp else 'ec2'} collection complete")
     print(f"{'='*60}")
     print(f"Output directory: {cluster_dir}")
     if zip_info:
         print(f"Handoff zip:      {zip_info['path']} ({zip_info['size_kb']:.1f} KB)")
-    print(f"\nNote: the sizing summary labels each section with its data source. CPU and")
-    print(f"      disk come from CloudWatch over the full window; operations, connections")
-    print(f"      and memory come from {samples} serverStatus delta(s). Raise --samples for variance.\n")
+    if onp:
+        print(f"\nNote: --source onp reads the database only. CPU, operations, connections and")
+        print(f"      memory come from {samples} serverStatus delta(s); disk I/O is not collected.")
+        print(f"      Raise --samples to widen the window (each sample is 60 s).\n")
+    else:
+        print(f"\nNote: the sizing summary labels each section with its data source. CPU and")
+        print(f"      disk come from CloudWatch over the full window; operations, connections")
+        print(f"      and memory come from {samples} serverStatus delta(s). Raise --samples for variance.\n")
 
     return {"output_dir": str(cluster_dir), "zip": zip_info}
 
@@ -5259,8 +5622,9 @@ def main():
     parser.add_argument("--version", action="version", version=f"metrics_collector.py {__version__}")
     parser.add_argument("--source", default="atlas", choices=["atlas", "ec2", "onp"],
                         help="Source topology to collect from. 'atlas' (default): MongoDB Atlas via Atlas API. "
-                             "'ec2': self-managed MongoDB on EC2 via CloudWatch (Phase 4 of consolidation — not yet implemented). "
-                             "'onp': self-managed MongoDB on customer-managed hardware (planned).")
+                             "'ec2': self-managed MongoDB on EC2 (database + CloudWatch). "
+                             "'onp': any other self-managed MongoDB (on-premises, Kubernetes pods, "
+                             "other clouds): database-side metrics only, no cloud API.")
     parser.add_argument("--granularity", default="PT1M", choices=["PT10S", "PT1M", "PT5M", "PT1H", "P1D"])
     parser.add_argument("--period", default=None, help="ISO 8601 duration (e.g., P2D, P14D). Auto-set if omitted.")
     parser.add_argument("--output", default=None, help="Output directory")
@@ -5285,7 +5649,15 @@ def main():
     parser.add_argument("--samples", default=1, type=int,
                         help="Number of MongoDB serverStatus delta samples for --source ec2 (default: 1). "
                              "Each sample takes 60s wall-clock. Use 3-5 for variance analysis on quiet clusters.")
+    parser.add_argument("--member-host-map", default=None, type=str, metavar="MAP",
+                        help="--source onp only. Rewrite member addresses that do not resolve from this "
+                             "host: 'from=to[,from=to...]' or '@file.json' ({from: to}). A key is host:port "
+                             "or a bare host; a value is host:port or a bare host (keeps the port). Example "
+                             "for Kubernetes port-forward: "
+                             "'pod-0.svc.cluster.local:27017=127.0.0.1:27018'.")
     args = parser.parse_args()
+    if args.member_host_map and args.source != "onp":
+        parser.error("--member-host-map applies to --source onp only")
 
     # Source dispatch — v2.1.0 consolidation.
     # Atlas is the default. EC2 preflight + collection landed in v2.1.0.
@@ -5294,10 +5666,9 @@ def main():
         _ec2_collect_pipeline(args, ctx)
         return
     if args.source == "onp":
-        raise NotImplementedError(
-            "--source onp (on-premises MongoDB) is not yet implemented.\n"
-            "Planned for a future release after --source ec2 is validated in production."
-        )
+        ctx = _onp_preflight(args)
+        _ec2_collect_pipeline(args, ctx)
+        return
 
     # From here on, args.source == "atlas" — original v2.0.3 flow preserved unchanged.
 
