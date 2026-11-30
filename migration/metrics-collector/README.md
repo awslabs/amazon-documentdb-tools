@@ -491,6 +491,20 @@ Same files as `--source ec2`, except `ec2_instances.json` and `cloudwatch.json`.
 
 How the sizing report differs: CPU is `cpu.process_cores_used`, the cores the mongod process used between readings (`extra_info` user + system CPU time over wall time). It excludes other processes on the host or pod. There is no disk I/O section and no multi-day history; `metric_sources` at the top of the summary states this.
 
+### Metrics to export from your monitoring tool
+
+`--source onp` reads MongoDB directly, so it sees only the `--samples` window. For an instance sizing decision, also export 14 days of the metrics below from the monitoring tool you already run (for example Prometheus, Grafana, Datadog, Dynatrace, New Relic, Zabbix or MongoDB Ops Manager). Use 5-minute resolution or finer, one series per member (each shard primary and secondary).
+
+| Metric | MongoDB source | Used for |
+|--------|----------------|----------|
+| CPU used by `mongod` (cores or %), and the CPU limit of the host or container | host or container metrics | vCPU of the instance |
+| WiredTiger cache bytes in use, and the configured cache size | `serverStatus().wiredTiger.cache`: `bytes currently in the cache`, `maximum bytes configured` | memory of the instance (working set) |
+| Operations per second by type | `serverStatus().opcounters`: insert, query, update, delete, getmore, command | throughput and peak hour |
+| Disk read and write IOPS, throughput and latency | host or volume metrics | storage and I/O |
+| Current connections | `serverStatus().connections.current` | connection limits of the instance |
+
+Share the P95 and the maximum of each metric per member, or the raw series as CSV, together with the collector output.
+
 ## Next Steps After Running
 
 1. **Review the sizing summary** (`*-sizing-summary.md`) for instance type and cluster type recommendations

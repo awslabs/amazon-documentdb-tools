@@ -14,6 +14,10 @@ CloudWatch, and the same collStats, index, compression, compat and sizing
 outputs. `onp_members.json` replaces `ec2_instances.json` and records
 `hostInfo` per member.
 
+The tool sees only the `--samples` window. The README section "Metrics to
+export from your monitoring tool" lists the 14-day metrics per member to export
+from the monitoring tool the cluster already uses, for instance sizing.
+
 ### Added — `--member-host-map` (onp only)
 
 Member addresses come from the cluster itself. On Kubernetes they are pod DNS
