@@ -483,7 +483,7 @@ Same as [`--source ec2`](#options-1), without `--aws-region`, plus:
 
 ### Output
 
-Same files as `--source ec2`, except `ec2_instances.json` and `cloudwatch.json`, plus:
+Same files as `--source ec2`, except `ec2_instances.json` and `cloudwatch.json`. The sizing report and summary carry the observed window in their name (`<cluster>-<N>m-sizing-report.json`, N = `--samples` minutes) instead of `14d`. Added:
 
 | File | Description |
 |------|-------------|
