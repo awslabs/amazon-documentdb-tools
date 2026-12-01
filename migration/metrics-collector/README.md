@@ -2,7 +2,7 @@
 
 Collects capacity metrics from a MongoDB deployment and produces a sizing package for migrating to Amazon DocumentDB. Works against MongoDB Atlas or self-managed MongoDB on Amazon EC2.
 
-**Current version:** 2.5.3 (see CHANGELOG.md)
+**Current version:** 2.7.0 (see CHANGELOG.md)
 
 Part of [amazon-documentdb-tools](https://github.com/awslabs/amazon-documentdb-tools). This is the measured counterpart to [`migration/sizing-tool`](../sizing-tool): `sizing-tool` is the quick self-service CSV and leaves the workload columns as placeholders for you to fill in by hand, while this tool measures them from a real metric window. Both use the same [`compression-review`](../../performance/compression-review) sampling.
 
@@ -15,14 +15,15 @@ Each of those sections is self-contained: prerequisites, installation, how to ru
 
 ## Sources
 
-The tool supports two source topologies via `--source`:
+The tool supports three source topologies via `--source`:
 
 | Source | Use for | Auth needed | Metric source |
 |---|---|---|---|
 | **`atlas`** (default) | MongoDB Atlas clusters | Atlas API key + DB user | Atlas Admin API |
 | **`ec2`** | Self-managed MongoDB on Amazon EC2 | DB user + AWS credentials (CloudWatch + EC2 read) | Amazon CloudWatch |
+| **`onp`** | Any other self-managed MongoDB: on-premises, Kubernetes pods (for example Amazon EKS), other clouds | DB user only | The database itself (`serverStatus`, `hostInfo`) |
 
-`--source` defaults to `atlas`, so existing Atlas invocations need no changes. A third value, `--source onp` (on-premises), is reserved and currently exits with a not-implemented message.
+`--source` defaults to `atlas`, so existing Atlas invocations need no changes.
 
 ## Sharded Cluster Support
 
@@ -69,7 +70,7 @@ Replication-lag metrics exist only on secondary processes, so they are requested
 
 Collected at 5-minute granularity over 14 days for every discovered instance.
 
-### From Direct MongoDB Connection (both sources)
+### From Direct MongoDB Connection (all sources)
 
 Collected by connecting to the deployment and running database commands:
 
@@ -82,7 +83,7 @@ Collected by connecting to the deployment and running database commands:
 
 When real Zstandard sampling is unavailable (the `zstandard` package is not installed, or the collection is empty), the tool falls back to a conservative **3.5:1** ratio. A real sampled ratio always takes precedence. The fallback is deliberately conservative: estimated size is data size divided by the ratio, so a higher ratio yields a smaller instance recommendation, and understating compression oversizes rather than undersizes.
 
-### From Compat-Tool (`--compat`, both sources)
+### From Compat-Tool (`--compat`, all sources)
 
 Runs the DocumentDB compatibility checkers against the deployment:
 
@@ -424,6 +425,86 @@ Same files as the Atlas source (sizing report, sizing summary, `cost-estimator.c
 
 ---
 
+## Self-managed MongoDB without a cloud API (`--source onp`)
+
+For MongoDB that is not on Atlas or Amazon EC2: on-premises hosts, Kubernetes pods (for example Amazon EKS), or another cloud. The tool reads only the database. It needs no AWS credentials and no cloud API.
+
+### Prerequisites
+
+1. **MongoDB URI** to any member of the replica set, or to the mongos for a sharded cluster. The database user needs `clusterMonitor` + `readAnyDatabase`.
+2. **A direct path to each data-bearing member** for per-node figures (WiredTiger cache, CPU, memory). On a sharded cluster, a user created through mongos exists only on the config servers: create the same user on each shard, or those members are listed as not sampled.
+3. **Python 3.9+** with the packages in `requirements.txt` (`boto3` is not needed).
+4. **`git`** on PATH, required only if using `--compat`.
+
+### Member names that do not resolve from your host
+
+The tool learns member addresses from the cluster (`replSetGetStatus`, or `config.shards` through a mongos). On Kubernetes these are pod DNS names such as `db-shard0-0.db-headless.ns.svc.cluster.local:27017`, which resolve only inside the cluster. If you reach the cluster with `kubectl port-forward` from a bastion or laptop, forward each member and pass `--member-host-map`:
+
+```bash
+# one forward for the mongos and one per shard member (example: 2 shards x 3 members)
+kubectl -n <ns> port-forward svc/<mongos-service> 27017:27017 &
+kubectl -n <ns> port-forward pod/<shard0-pod-0> 27101:27017 &
+# ... one line per member, ports 27102-27106
+
+python3 metrics_collector.py --source onp --compat --samples 5 \
+    --uri "mongodb://user:pass@127.0.0.1:27017/?authSource=admin" \
+    --cluster my-cluster \
+    --member-host-map @hostmap.json
+```
+
+`hostmap.json` maps each address the cluster reports to the address you reach it on:
+
+```json
+{
+  "<shard0-pod-0>.<headless-service>.<ns>.svc.cluster.local:27017": "127.0.0.1:27101",
+  "<shard0-pod-1>.<headless-service>.<ns>.svc.cluster.local:27017": "127.0.0.1:27102"
+}
+```
+
+The flag also takes an inline list (`from=to,from=to`). A key is `host:port` or a bare host; a value is `host:port` or a bare host (keeps the port). Addresses with no entry are used as reported. Output files keep the cluster's own member names; `onp_members.json` records the address each one was reached on.
+
+### Preflight Checks
+
+| Gate | What it checks |
+|------|----------------|
+| [1/3] | MongoDB URI reachable, auth valid, topology detected, `clusterMonitor` role present |
+| [2/3] | Direct connection to each data-bearing member (through `--member-host-map` if given). A member that fails is printed with its reason; the run continues with the members it reached |
+| [3/3] | If `--compat`, MongoDB version is 5.0 or later |
+
+### Options
+
+Same as [`--source ec2`](#options-1), without `--aws-region`, plus:
+
+| Flag | Required | Description |
+|------|----------|-------------|
+| `--source onp` | **Yes** | Selects this path |
+| `--member-host-map MAP` | No | `from=to[,from=to...]` or `@file.json`. See above. **onp source only.** |
+| `--samples N` | No | Consecutive 60-second `serverStatus` deltas. This is the whole observation window for CPU, operations and memory, so use 5 or more and run at peak hours |
+
+### Output
+
+Same files as `--source ec2`, except `ec2_instances.json` and `cloudwatch.json`. The sizing report and summary carry the observed window in their name (`<cluster>-<N>m-sizing-report.json`, N = `--samples` minutes) instead of `14d`. Added:
+
+| File | Description |
+|------|-------------|
+| `onp_members.json` | Topology, server version, the host map, each member with the address it was reached on (or the error), and `hostInfo` per member (cores, memory size and limit, CPU architecture, OS) |
+
+How the sizing report differs: CPU is `cpu.process_cores_used`, the cores the mongod process used between readings (`extra_info` user + system CPU time over wall time). It excludes other processes on the host or pod. There is no disk I/O section and no multi-day history; `metric_sources` at the top of the summary states this.
+
+### Metrics to export from your monitoring tool
+
+`--source onp` reads MongoDB directly, so it sees only the `--samples` window. For an instance sizing decision, also export 14 days of the metrics below from the monitoring tool you already run (for example Prometheus, Grafana, Datadog, Dynatrace, New Relic, Zabbix or MongoDB Ops Manager). Use 5-minute resolution or finer, one series per member (each shard primary and secondary).
+
+| Metric | MongoDB source | Used for |
+|--------|----------------|----------|
+| CPU used by `mongod` (cores or %), and the CPU limit of the host or container | host or container metrics | vCPU of the instance |
+| WiredTiger cache bytes in use, and the configured cache size | `serverStatus().wiredTiger.cache`: `bytes currently in the cache`, `maximum bytes configured` | memory of the instance (working set) |
+| Operations per second by type | `serverStatus().opcounters`: insert, query, update, delete, getmore, command | throughput and peak hour |
+| Disk read and write IOPS, throughput and latency | host or volume metrics | storage and I/O |
+| Current connections | `serverStatus().connections.current` | connection limits of the instance |
+
+Share the P95 and the maximum of each metric per member, or the raw series as CSV, together with the collector output.
+
 ## Next Steps After Running
 
 1. **Review the sizing summary** (`*-sizing-summary.md`) for instance type and cluster type recommendations
@@ -474,7 +555,7 @@ Originally documented at v2.0.0 and re-confirmed at v2.4.0.
 - **URI passwords with special characters** must be percent-encoded, per pymongo.
 - **`--source ec2` is single-region.** All discovered instances must be in one AWS region.
 - **`--source ec2` operations and memory figures cover the `--samples` window only**, not 14 days. See that section's Output notes.
-- **`--source onp`** (on-premises) is reserved and not implemented.
+- **`--source onp` has no host-metric history.** CPU, operations and memory cover the `--samples` window only, and disk I/O is not collected. CPU is the mongod process only (`serverStatus` `extra_info`, Linux).
 
 ## License
 
