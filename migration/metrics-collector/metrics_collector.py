@@ -51,10 +51,11 @@ or unreachable hosts.
 import argparse, csv, difflib, json, logging, os, re, shutil, socket, subprocess, sys, time, urllib.request, zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -353,6 +354,8 @@ class AtlasClient:
 
 SP_WORKSPACES_API_VERSION = "2023-02-01"
 SP_PROCESSORS_API_VERSION = "2024-05-30"
+SP_CONNECTIONS_API_VERSION = "2023-02-01"
+SP_PAGE_SIZE = 100
 # Stages that send data out of the processor; each one is a pipeline the
 # customer must rebuild on AWS.
 SP_SINK_STAGES = ("$iceberg", "$merge", "$emit", "$https", "$externalFunction")
@@ -373,6 +376,7 @@ def _sp_scan_pipeline(pipeline):
                 if k in SP_SINK_STAGES:
                     hit = {"stage": k}
                     if k == "$iceberg" and isinstance(v, dict):
+                        # MongoDB docs ($iceberg stage): mode is optional and "Defaults to cdc".
                         hit["mode"] = v.get("mode", "cdc")
                         cat = v.get("catalog")
                         hit["catalog"] = cat.get("type") if isinstance(cat, dict) else None
@@ -388,20 +392,74 @@ def _sp_scan_pipeline(pipeline):
     return hits
 
 
-def _sp_summarize(workspaces, processors_by_ws):
+def _sp_scan_sources(pipeline):
+    """Return the $source stages of a processor pipeline: connection, db, coll.
+
+    A $source on a Cluster connection reads that cluster's change stream, which
+    is the dependency that breaks when the cluster moves at cutover.
+    """
+    out = []
+    for stage in pipeline or []:
+        if isinstance(stage, dict) and isinstance(stage.get("$source"), dict):
+            src = stage["$source"]
+            out.append({"connection": src.get("connectionName"), "db": src.get("db"),
+                        "coll": src.get("coll")})
+    return out
+
+
+def _sp_get_all(client, path, api_version):
+    """GET every page of a Stream Processing list.
+
+    Returns (status, results, truncated). status is the first page's HTTP
+    status; results is None when that page is not readable. truncated is True
+    when a later page fails, so a cut-short list is never reported as complete.
+    """
+    results, page = [], 1
+    while True:
+        status, body = client.get_status(path, params={"itemsPerPage": SP_PAGE_SIZE, "pageNum": page},
+                                         api_version=api_version)
+        if status != 200 or body is None:
+            return (status, None, False) if page == 1 else (200, results, True)
+        batch = body.get("results") or []
+        results.extend(batch)
+        total = body.get("totalCount")
+        if not batch or len(batch) < SP_PAGE_SIZE or (isinstance(total, int) and len(results) >= total):
+            return 200, results, False
+        page += 1
+
+
+def _sp_not_checked(reason):
+    """Report block for a project whose workspace list could not be read."""
+    return {"checked": False, "reason": reason, "workspaces": [], "workspace_count": None,
+            "processors_readable": False, "iceberg_processors": None, "sink_stage_counts": {},
+            "change_stream_sources": None, "source_type_counts": {}, "truncated": False}
+
+
+def _sp_summarize(workspaces, processors_by_ws, connections_by_ws=None, truncated=False):
     """Build the stream_processing report block.
 
     ``processors_by_ws`` maps workspace name to either a list of processor
     dicts or a string reason when the list could not be read.
+    ``connections_by_ws`` maps workspace name to a {connection name: connection
+    dict} map, or a string reason; it gives each $source its type and cluster.
     """
-    out = {"workspaces": [], "processors_readable": True, "iceberg_processors": 0,
-           "sink_stage_counts": {}}
+    connections_by_ws = connections_by_ws or {}
+    out = {"checked": True, "workspaces": [], "processors_readable": True, "iceberg_processors": 0,
+           "sink_stage_counts": {}, "change_stream_sources": 0, "source_type_counts": {},
+           "truncated": bool(truncated)}
     for ws in workspaces:
         name = ws.get("name")
         entry = {"name": name,
                  "tier": (ws.get("streamConfig") or {}).get("tier"),
                  "region": (ws.get("dataProcessRegion") or {}).get("region")}
         procs = processors_by_ws.get(name)
+        conns = connections_by_ws.get(name)
+        if isinstance(conns, str):
+            entry["connections_unreadable"] = conns
+            conns = {}
+        conns = conns or {}
+        if procs is None:
+            procs = []
         if isinstance(procs, str):
             entry["processors"] = None
             entry["processors_unreadable"] = procs
@@ -410,46 +468,70 @@ def _sp_summarize(workspaces, processors_by_ws):
             entry["processors"] = []
             for pr in procs or []:
                 sinks = _sp_scan_pipeline(pr.get("pipeline"))
+                sources = []
+                for src in _sp_scan_sources(pr.get("pipeline")):
+                    c = conns.get(src["connection"]) or {}
+                    src["type"] = c.get("type")
+                    if c.get("clusterName"):
+                        src["cluster"] = c.get("clusterName")
+                    sources.append(src)
+                    t = src["type"] or "unknown"
+                    out["source_type_counts"][t] = out["source_type_counts"].get(t, 0) + 1
+                if any(s.get("type") == "Cluster" for s in sources):
+                    out["change_stream_sources"] += 1
                 entry["processors"].append({"name": pr.get("name"), "state": pr.get("state"),
-                                            "tier": pr.get("tier"), "sinks": sinks})
+                                            "tier": pr.get("tier"), "sources": sources, "sinks": sinks})
                 for h in sinks:
                     out["sink_stage_counts"][h["stage"]] = out["sink_stage_counts"].get(h["stage"], 0) + 1
                 if any(h["stage"] == "$iceberg" for h in sinks):
                     out["iceberg_processors"] += 1
         out["workspaces"].append(entry)
     out["workspace_count"] = len(out["workspaces"])
+    if workspaces and not any(isinstance(processors_by_ws.get(w.get("name")), list) for w in workspaces):
+        # No processor list was readable: the counts are unknown, not zero.
+        out["iceberg_processors"] = None
+        out["change_stream_sources"] = None
     return out
 
 
 def collect_stream_processing(client, output_dir):
     """Inventory Atlas Stream Processing workspaces and processors.
 
-    Writes stream_processing.json and returns the summary, or None when the
-    workspace list itself could not be read (the reason is printed).
+    Writes stream_processing.json and always returns a block: when the
+    workspace list itself is not readable, the block says checked: false with
+    the reason, so "not checked" is never read as "no workspaces".
     """
-    status, body = client.get_status("/streams", params={"itemsPerPage": 100},
-                                     api_version=SP_WORKSPACES_API_VERSION)
-    if status != 200 or body is None:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    status, workspaces, truncated = _sp_get_all(client, "/streams", SP_WORKSPACES_API_VERSION)
+    if workspaces is None:
+        summary = _sp_not_checked(f"HTTP {status}: workspace list not readable")
+        with open(output_dir / "stream_processing.json", "w") as f:
+            json.dump(summary, f, indent=2, default=str)
         print(f"  Stream Processing: workspace list not readable (HTTP {status}); not checked")
-        return None
-    workspaces = body.get("results", [])
-    processors_by_ws = {}
+        return summary
+    processors_by_ws, connections_by_ws = {}, {}
     for ws in workspaces:
         name = ws.get("name")
-        st, pb = client.get_status(f"/streams/{name}/processors", params={"itemsPerPage": 100},
-                                   api_version=SP_PROCESSORS_API_VERSION)
-        if st == 200 and pb is not None:
-            processors_by_ws[name] = pb.get("results", [])
+        qname = quote(str(name), safe="")
+        st, procs, trunc = _sp_get_all(client, f"/streams/{qname}/processors", SP_PROCESSORS_API_VERSION)
+        truncated = truncated or trunc
+        if procs is not None:
+            processors_by_ws[name] = procs
         elif st in (401, 403):
             processors_by_ws[name] = (f"HTTP {st}: API key lacks Project Stream Processing "
                                       f"Manager; processors not checked")
         else:
             processors_by_ws[name] = f"HTTP {st}: processors not checked"
-    summary = _sp_summarize(workspaces, processors_by_ws)
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+        st, conns, trunc = _sp_get_all(client, f"/streams/{qname}/connections", SP_CONNECTIONS_API_VERSION)
+        truncated = truncated or trunc
+        connections_by_ws[name] = ({c.get("name"): c for c in conns} if conns is not None
+                                   else f"HTTP {st}: connections not checked (needs Project Stream Processing Manager)")
+    summary = _sp_summarize(workspaces, processors_by_ws, connections_by_ws, truncated)
     with open(output_dir / "stream_processing.json", "w") as f:
         json.dump(summary, f, indent=2, default=str)
+    if truncated:
+        print("  Stream Processing: WARNING a later page of a list failed; counts are a lower bound")
     if not workspaces:
         print("  Stream Processing: no workspaces in this project")
     elif not summary["processors_readable"]:
@@ -2663,10 +2745,22 @@ def _generate_sizing_summary_md(report, md_path, pct):
     a(f"")
 
     sp = report.get("stream_processing")
-    if sp and sp.get("workspace_count"):
+    if sp and sp.get("checked") is False:
+        a(f"## Atlas Stream Processing")
+        a(f"")
+        a(f"- **Not checked** ({sp.get('reason')}). Ask the customer whether the project uses Atlas Stream Processing.")
+        a(f"")
+    elif sp and not sp.get("workspace_count"):
+        a(f"## Atlas Stream Processing")
+        a(f"")
+        a(f"- Checked: 0 workspaces in this project.")
+        a(f"")
+    elif sp:
         a(f"## Atlas Stream Processing")
         a(f"")
         a(f"- Workspaces: {sp['workspace_count']}")
+        if sp.get("truncated"):
+            a(f"- WARNING: a later page of a list failed; the counts below are a lower bound.")
         if not sp.get("processors_readable"):
             a(f"- Processors: **not checked** (the API key needs Project Stream Processing Manager). "
               f"Workspaces exist, so ask the customer which processors run and where they write.")
@@ -2674,6 +2768,12 @@ def _generate_sizing_summary_md(report, md_path, pct):
             a(f"- Processors writing to Apache Iceberg (`$iceberg`): {sp['iceberg_processors']}")
             if sp.get("sink_stage_counts"):
                 a(f"- Sink stages: " + ", ".join(f"`{k}` x{v}" for k, v in sorted(sp["sink_stage_counts"].items())))
+            if sp.get("source_type_counts"):
+                a(f"- Sources (`$source` by connection type): "
+                  + ", ".join(f"{k} x{v}" for k, v in sorted(sp["source_type_counts"].items())))
+            if sp.get("change_stream_sources"):
+                a(f"- Processors that read this project's cluster change streams: {sp['change_stream_sources']} "
+                  f"(they stop reading at cutover; repoint each one)")
         a(f"- DocumentDB has no managed stream processing; each processor with a sink is a pipeline "
           f"to rebuild on AWS before cutover.")
         a(f"")
@@ -5870,7 +5970,7 @@ def main():
     _sp = None  # stays None if the step below fails; reports then omit the block
     with _Step("collect_stream_processing"):
         _sp = collect_stream_processing(client, out)
-    _sp_extra = {"stream_processing": _sp} if _sp is not None else None
+    _sp_extra = {"stream_processing": _sp} if _sp is not None else None  # None only if the step raised
 
     if args.all:
         runs = [
