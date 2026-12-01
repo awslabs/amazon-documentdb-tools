@@ -79,10 +79,12 @@ def test_permission_denied_is_not_reported_as_zero(tmp_path):
     assert "Stream Processing Manager" in ws["processors_unreadable"]
 
 
-def test_unreadable_workspace_list_returns_none(tmp_path):
+def test_unreadable_workspace_list_is_not_checked_not_none(tmp_path):
     client = _FakeClient({"/streams": (401, None)})
-    assert mc.collect_stream_processing(client, tmp_path) is None
-    assert not (tmp_path / "stream_processing.json").exists()
+    sp = mc.collect_stream_processing(client, tmp_path)
+    assert sp["checked"] is False and "HTTP 401" in sp["reason"]
+    assert sp["workspace_count"] is None  # unknown, never 0
+    assert json.loads((tmp_path / "stream_processing.json").read_text()) == sp
 
 
 def test_no_workspaces(tmp_path):
@@ -110,5 +112,77 @@ def test_summary_md_counts_iceberg(tmp_path):
     assert "(`$iceberg`): 1" in text
 
 
-def test_summary_md_omits_section_without_workspaces(tmp_path):
-    assert "Atlas Stream Processing" not in _render_md(tmp_path, mc._sp_summarize([], {}))
+def test_summary_md_states_zero_workspaces(tmp_path):
+    text = _render_md(tmp_path, mc._sp_summarize([], {}))
+    assert "## Atlas Stream Processing" in text and "0 workspaces" in text
+
+
+def test_summary_md_states_not_checked(tmp_path):
+    text = _render_md(tmp_path, mc._sp_not_checked("HTTP 403: workspace list not readable"))
+    assert "**Not checked** (HTTP 403" in text
+
+
+class _PagingClient:
+    """Serves /streams in pages of SP_PAGE_SIZE; fail_page makes that page return 500."""
+
+    def __init__(self, total, fail_page=None):
+        self.total, self.fail_page, self.calls = total, fail_page, []
+
+    def get_status(self, path, params=None, api_version=None):
+        self.calls.append((path, dict(params or {})))
+        if path != "/streams":
+            return 200, {"results": [], "totalCount": 0}
+        page = (params or {}).get("pageNum", 1)
+        if page == self.fail_page:
+            return 500, None
+        size = mc.SP_PAGE_SIZE
+        names = [f"ws{i}" for i in range(self.total)][(page - 1) * size: page * size]
+        return 200, {"results": [{"name": n} for n in names], "totalCount": self.total}
+
+
+def test_workspace_list_pages_past_the_first_100(tmp_path):
+    client = _PagingClient(total=mc.SP_PAGE_SIZE + 7)
+    sp = mc.collect_stream_processing(client, tmp_path)
+    assert sp["workspace_count"] == mc.SP_PAGE_SIZE + 7 and sp["truncated"] is False
+    assert [c[1]["pageNum"] for c in client.calls if c[0] == "/streams"] == [1, 2]
+
+
+def test_failed_later_page_marks_truncated(tmp_path):
+    sp = mc.collect_stream_processing(_PagingClient(total=mc.SP_PAGE_SIZE + 7, fail_page=2), tmp_path)
+    assert sp["truncated"] is True and sp["workspace_count"] == mc.SP_PAGE_SIZE
+    assert "lower bound" in _render_md(tmp_path, sp)
+
+
+def test_workspace_name_is_url_encoded(tmp_path):
+    client = _FakeClient({"/streams": (200, {"results": [{"name": "my ws/1"}]})})
+    mc.collect_stream_processing(client, tmp_path)
+    paths = [c[0] for c in client.calls]
+    assert "/streams/my%20ws%2F1/processors" in paths and "/streams/my%20ws%2F1/connections" in paths
+
+
+def test_sources_get_connection_type_and_cluster(tmp_path):
+    client = _FakeClient({
+        "/streams": (200, {"results": [{"name": "ws1"}]}),
+        "/streams/ws1/processors": (200, {"results": [{"name": "p1", "state": "STARTED", "pipeline": ICEBERG_PIPELINE}]}),
+        "/streams/ws1/connections": (200, {"results": [{"name": "atlas", "type": "Cluster", "clusterName": "prod-1"},
+                                                       {"name": "s3", "type": "S3"}]}),
+    })
+    sp = mc.collect_stream_processing(client, tmp_path)
+    src = sp["workspaces"][0]["processors"][0]["sources"]
+    assert src == [{"connection": "atlas", "db": "shop", "coll": "orders", "type": "Cluster", "cluster": "prod-1"}]
+    assert sp["change_stream_sources"] == 1 and sp["source_type_counts"] == {"Cluster": 1}
+    text = _render_md(tmp_path, sp)
+    assert "Cluster x1" in text and "change streams: 1" in text
+
+
+def test_unreadable_connections_keep_sources_untyped(tmp_path):
+    client = _FakeClient({
+        "/streams": (200, {"results": [{"name": "ws1"}]}),
+        "/streams/ws1/processors": (200, {"results": [{"name": "p1", "pipeline": ICEBERG_PIPELINE}]}),
+        "/streams/ws1/connections": (403, None),
+    })
+    sp = mc.collect_stream_processing(client, tmp_path)
+    ws = sp["workspaces"][0]
+    assert "connections not checked" in ws["connections_unreadable"]
+    assert ws["processors"][0]["sources"][0]["type"] is None
+    assert sp["source_type_counts"] == {"unknown": 1} and sp["change_stream_sources"] == 0

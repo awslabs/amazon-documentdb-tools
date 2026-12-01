@@ -2,7 +2,7 @@
 
 Collects capacity metrics from a MongoDB deployment and produces a sizing package for migrating to Amazon DocumentDB. Works against MongoDB Atlas or self-managed MongoDB on Amazon EC2.
 
-**Current version:** 2.8.0 (see CHANGELOG.md)
+**Current version:** 2.9.0 (see CHANGELOG.md)
 
 Part of [amazon-documentdb-tools](https://github.com/awslabs/amazon-documentdb-tools). This is the measured counterpart to [`migration/sizing-tool`](../sizing-tool): `sizing-tool` is the quick self-service CSV and leaves the workload columns as placeholders for you to fill in by hand, while this tool measures them from a real metric window. Both use the same [`compression-review`](../../performance/compression-review) sampling.
 
@@ -65,7 +65,7 @@ Replication-lag metrics exist only on secondary processes, so they are requested
 
 Collected once per project:
 
-- **Atlas Stream Processing:** stream workspaces, and for each processor its state and the stages that send data out of it (`$iceberg` with its mode and catalog type, `$merge`, `$emit`, `$https`, `$externalFunction`). DocumentDB has no managed stream processing, so each processor with a sink is a pipeline to rebuild on AWS. Listing workspaces works with `Project Read Only`; listing processors needs `Project Stream Processing Manager`. With the minimum key the report says processors were **not checked**, never that there are none.
+- **Atlas Stream Processing:** stream workspaces, and for each processor its state and the stages that send data out of it (`$iceberg` with its mode and catalog type, `$merge`, `$emit`, `$https`, `$externalFunction`). DocumentDB has no managed stream processing, so each processor with a sink is a pipeline to rebuild on AWS. Each processor also lists its sources (`$source` connection, database and collection, with the connection type and cluster name from the workspace's connections), and the summary counts the processors that read this project's cluster change streams: those stop at cutover. Listing workspaces works with `Project Read Only`; listing processors needs `Project Stream Processing Manager`. With the minimum key the report says processors were **not checked**, never that there are none. Every Atlas run writes the block: when the workspace list is not readable it says `checked: false` with the HTTP status, and a project with no workspaces gets one "0 workspaces" line. Lists are read page by page; if a later page fails, the summary says the counts are a lower bound.
 
 ### From CloudWatch (`--source ec2`)
 
