@@ -77,6 +77,14 @@ def test_permission_denied_is_not_reported_as_zero(tmp_path):
     ws = sp["workspaces"][0]
     assert ws["processors"] is None
     assert "Stream Processing Manager" in ws["processors_unreadable"]
+    # nothing readable: counts are unknown, never zero
+    assert sp["iceberg_processors"] is None and sp["change_stream_sources"] is None
+
+
+def test_partly_readable_keeps_counts(tmp_path):
+    sp = mc._sp_summarize([{"name": "a"}, {"name": "b"}],
+                          {"a": [{"name": "p1", "pipeline": ICEBERG_PIPELINE}], "b": "HTTP 401: no"})
+    assert sp["processors_readable"] is False and sp["iceberg_processors"] == 1
 
 
 def test_unreadable_workspace_list_is_not_checked_not_none(tmp_path):

@@ -487,6 +487,10 @@ def _sp_summarize(workspaces, processors_by_ws, connections_by_ws=None, truncate
                     out["iceberg_processors"] += 1
         out["workspaces"].append(entry)
     out["workspace_count"] = len(out["workspaces"])
+    if workspaces and not any(isinstance(processors_by_ws.get(w.get("name")), list) for w in workspaces):
+        # No processor list was readable: the counts are unknown, not zero.
+        out["iceberg_processors"] = None
+        out["change_stream_sources"] = None
     return out
 
 
@@ -522,7 +526,7 @@ def collect_stream_processing(client, output_dir):
         st, conns, trunc = _sp_get_all(client, f"/streams/{qname}/connections", SP_CONNECTIONS_API_VERSION)
         truncated = truncated or trunc
         connections_by_ws[name] = ({c.get("name"): c for c in conns} if conns is not None
-                                   else f"HTTP {st}: connections not checked")
+                                   else f"HTTP {st}: connections not checked (needs Project Stream Processing Manager)")
     summary = _sp_summarize(workspaces, processors_by_ws, connections_by_ws, truncated)
     with open(output_dir / "stream_processing.json", "w") as f:
         json.dump(summary, f, indent=2, default=str)

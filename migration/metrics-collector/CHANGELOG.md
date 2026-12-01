@@ -8,7 +8,8 @@ All notable changes to metrics_collector.py are documented here.
 
 Each processor now lists its `$source` stages (connection, database,
 collection) with the connection type and, for a Cluster connection, the
-cluster name, read from the workspace's connections. The report counts the
+cluster name, read from the workspace's connections (this list needs
+Project Stream Processing Manager, like the processors). The report counts the
 processors that read this project's cluster change streams
 (`change_stream_sources`) and the sources per connection type; the summary
 prints both. A processor that reads a cluster's change stream stops at cutover
@@ -25,6 +26,9 @@ and must be repointed.
   page; a failed later page sets `truncated: true` and the summary says the
   counts are a lower bound.
 - The workspace name is URL-encoded in the processors and connections paths.
+- When no processor list is readable (the key lacks Project Stream Processing
+  Manager; measured: 401 with Project Read Only), `iceberg_processors` and
+  `change_stream_sources` are `null` instead of 0.
 - The `$iceberg` `mode` default stays `cdc`, now with its source: the MongoDB
   `$iceberg` stage reference says the field is optional and "Defaults to cdc".
 
