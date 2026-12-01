@@ -54,7 +54,7 @@ from pathlib import Path
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -299,6 +299,30 @@ class AtlasClient:
                 time.sleep(2 ** attempt)
         return None
 
+    def get_status(self, path, params=None, api_version=None):
+        """One GET that keeps the HTTP status, so a permission denial is not
+        mistaken for an empty result. Returns (status, json_or_None); status 0
+        means the request itself failed."""
+        with self._lock:
+            now = time.time()
+            elapsed = now - self._last_call
+            if elapsed < 1.5:
+                time.sleep(1.5 - elapsed)
+            self._last_call = time.time()
+        url = f"{BASE_URL}/groups/{self.project_id}{path}"
+        hdrs = dict(HEADERS)
+        if api_version:
+            hdrs["Accept"] = f"application/vnd.atlas.{api_version}+json"
+        try:
+            r = requests.get(url, auth=self.auth, headers=hdrs, params=params, timeout=30)
+        except requests.exceptions.RequestException:
+            return 0, None
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        return r.status_code, body
+
     def get_paginated(self, path, params=None):
         """Handle Atlas API pagination."""
         results = []
@@ -317,6 +341,124 @@ class AtlasClient:
             else:
                 break
         return results
+
+
+# --- Atlas Stream Processing detection -------------------------------------
+# Stream processors are application dependencies that DocumentDB has no
+# managed equivalent for (for example a $iceberg stage writing change streams
+# to Apache Iceberg tables). Listing workspaces needs Project Read Only;
+# listing processors needs Project Stream Processing Manager (Atlas Admin API
+# v2 OpenAPI spec, getGroupStreamProcessors). With the minimum key the tool
+# documents, processors are reported as unreadable, never as absent.
+
+SP_WORKSPACES_API_VERSION = "2023-02-01"
+SP_PROCESSORS_API_VERSION = "2024-05-30"
+# Stages that send data out of the processor; each one is a pipeline the
+# customer must rebuild on AWS.
+SP_SINK_STAGES = ("$iceberg", "$merge", "$emit", "$https", "$externalFunction")
+
+
+def _sp_scan_pipeline(pipeline):
+    """Return the sink stages found in a stream processor pipeline.
+
+    Walks nested structures so a stage inside a sub-pipeline is still found.
+    Each hit is a dict with the stage name and, for $iceberg, the mode and
+    catalog type.
+    """
+    hits = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in SP_SINK_STAGES:
+                    hit = {"stage": k}
+                    if k == "$iceberg" and isinstance(v, dict):
+                        hit["mode"] = v.get("mode", "cdc")
+                        cat = v.get("catalog")
+                        hit["catalog"] = cat.get("type") if isinstance(cat, dict) else None
+                    if k == "$emit" and isinstance(v, dict):
+                        hit["connection"] = v.get("connectionName")
+                    hits.append(hit)
+                walk(v)
+        elif isinstance(node, list):
+            for x in node:
+                walk(x)
+
+    walk(pipeline or [])
+    return hits
+
+
+def _sp_summarize(workspaces, processors_by_ws):
+    """Build the stream_processing report block.
+
+    ``processors_by_ws`` maps workspace name to either a list of processor
+    dicts or a string reason when the list could not be read.
+    """
+    out = {"workspaces": [], "processors_readable": True, "iceberg_processors": 0,
+           "sink_stage_counts": {}}
+    for ws in workspaces:
+        name = ws.get("name")
+        entry = {"name": name,
+                 "tier": (ws.get("streamConfig") or {}).get("tier"),
+                 "region": (ws.get("dataProcessRegion") or {}).get("region")}
+        procs = processors_by_ws.get(name)
+        if isinstance(procs, str):
+            entry["processors"] = None
+            entry["processors_unreadable"] = procs
+            out["processors_readable"] = False
+        else:
+            entry["processors"] = []
+            for pr in procs or []:
+                sinks = _sp_scan_pipeline(pr.get("pipeline"))
+                entry["processors"].append({"name": pr.get("name"), "state": pr.get("state"),
+                                            "tier": pr.get("tier"), "sinks": sinks})
+                for h in sinks:
+                    out["sink_stage_counts"][h["stage"]] = out["sink_stage_counts"].get(h["stage"], 0) + 1
+                if any(h["stage"] == "$iceberg" for h in sinks):
+                    out["iceberg_processors"] += 1
+        out["workspaces"].append(entry)
+    out["workspace_count"] = len(out["workspaces"])
+    return out
+
+
+def collect_stream_processing(client, output_dir):
+    """Inventory Atlas Stream Processing workspaces and processors.
+
+    Writes stream_processing.json and returns the summary, or None when the
+    workspace list itself could not be read (the reason is printed).
+    """
+    status, body = client.get_status("/streams", params={"itemsPerPage": 100},
+                                     api_version=SP_WORKSPACES_API_VERSION)
+    if status != 200 or body is None:
+        print(f"  Stream Processing: workspace list not readable (HTTP {status}); not checked")
+        return None
+    workspaces = body.get("results", [])
+    processors_by_ws = {}
+    for ws in workspaces:
+        name = ws.get("name")
+        st, pb = client.get_status(f"/streams/{name}/processors", params={"itemsPerPage": 100},
+                                   api_version=SP_PROCESSORS_API_VERSION)
+        if st == 200 and pb is not None:
+            processors_by_ws[name] = pb.get("results", [])
+        elif st in (401, 403):
+            processors_by_ws[name] = (f"HTTP {st}: API key lacks Project Stream Processing "
+                                      f"Manager; processors not checked")
+        else:
+            processors_by_ws[name] = f"HTTP {st}: processors not checked"
+    summary = _sp_summarize(workspaces, processors_by_ws)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with open(output_dir / "stream_processing.json", "w") as f:
+        json.dump(summary, f, indent=2, default=str)
+    if not workspaces:
+        print("  Stream Processing: no workspaces in this project")
+    elif not summary["processors_readable"]:
+        print(f"  Stream Processing: {len(workspaces)} workspace(s); processors NOT checked "
+              f"(grant Project Stream Processing Manager to inventory them)")
+    else:
+        print(f"  Stream Processing: {len(workspaces)} workspace(s), "
+              f"{summary['iceberg_processors']} processor(s) writing to Apache Iceberg")
+    return summary
 
 
 def period_to_start(period):
@@ -2519,6 +2661,22 @@ def _generate_sizing_summary_md(report, md_path, pct):
 
     a(f"- **VERSION:** DocumentDB 8.0 recommended (Zstandard compression, new query planner)")
     a(f"")
+
+    sp = report.get("stream_processing")
+    if sp and sp.get("workspace_count"):
+        a(f"## Atlas Stream Processing")
+        a(f"")
+        a(f"- Workspaces: {sp['workspace_count']}")
+        if not sp.get("processors_readable"):
+            a(f"- Processors: **not checked** (the API key needs Project Stream Processing Manager). "
+              f"Workspaces exist, so ask the customer which processors run and where they write.")
+        else:
+            a(f"- Processors writing to Apache Iceberg (`$iceberg`): {sp['iceberg_processors']}")
+            if sp.get("sink_stage_counts"):
+                a(f"- Sink stages: " + ", ".join(f"`{k}` x{v}" for k, v in sorted(sp["sink_stage_counts"].items())))
+        a(f"- DocumentDB has no managed stream processing; each processor with a sink is a pipeline "
+          f"to rebuild on AWS before cutover.")
+        a(f"")
 
     with open(md_path, "w") as f:
         f.write("\n".join(lines))
@@ -5708,6 +5866,12 @@ def main():
     # Determine output dir early for logging
     out = args.output or f"metrics-collector-{datetime.now().strftime('%Y%m%d-%H%M')}"
 
+    # Project-level, so collected once per run and merged into every report.
+    _sp = None  # stays None if the step below fails; reports then omit the block
+    with _Step("collect_stream_processing"):
+        _sp = collect_stream_processing(client, out)
+    _sp_extra = {"stream_processing": _sp} if _sp is not None else None
+
     if args.all:
         runs = [
             ("PT5M",  "P14D",  "14d"),
@@ -5723,7 +5887,7 @@ def main():
             if not cached_cs and cs:
                 cached_cs = cs  # Reuse collStats for subsequent windows
             with _Step(f"generate_report {label}"):
-                generate_report(metrics, procs, gran, period, out, args.percentile, names, label, cs)
+                generate_report(metrics, procs, gran, period, out, args.percentile, names, label, cs, report_extra=_sp_extra)
             last_metrics, last_cs = metrics, cs
         if args.uri and last_metrics:
             with _Step("generate_sizing_csv"):
@@ -5733,7 +5897,7 @@ def main():
         with _Timer(f"collect_metrics {args.granularity}/{period}"):
             metrics, procs, names, cs = collect_metrics(client, args.granularity, period, out)
         with _Step("generate_report"):
-            generate_report(metrics, procs, args.granularity, period, out, args.percentile, names, collstats=cs)
+            generate_report(metrics, procs, args.granularity, period, out, args.percentile, names, collstats=cs, report_extra=_sp_extra)
         if args.uri:
             with _Step("generate_sizing_csv"):
                 generate_sizing_csv(args.uri, cs, metrics, args.percentile, out)

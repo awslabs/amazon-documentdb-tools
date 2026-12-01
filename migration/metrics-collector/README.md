@@ -2,7 +2,7 @@
 
 Collects capacity metrics from a MongoDB deployment and produces a sizing package for migrating to Amazon DocumentDB. Works against MongoDB Atlas or self-managed MongoDB on Amazon EC2.
 
-**Current version:** 2.7.0 (see CHANGELOG.md)
+**Current version:** 2.8.0 (see CHANGELOG.md)
 
 Part of [amazon-documentdb-tools](https://github.com/awslabs/amazon-documentdb-tools). This is the measured counterpart to [`migration/sizing-tool`](../sizing-tool): `sizing-tool` is the quick self-service CSV and leaves the workload columns as placeholders for you to fill in by hand, while this tool measures them from a real metric window. Both use the same [`compression-review`](../../performance/compression-review) sampling.
 
@@ -63,6 +63,10 @@ Collected per node, for every process in the cluster:
 
 Replication-lag metrics exist only on secondary processes, so they are requested only for those roles. A primary has no replication lag, and the Atlas API rejects the metric name outright rather than returning an empty series.
 
+Collected once per project:
+
+- **Atlas Stream Processing:** stream workspaces, and for each processor its state and the stages that send data out of it (`$iceberg` with its mode and catalog type, `$merge`, `$emit`, `$https`, `$externalFunction`). DocumentDB has no managed stream processing, so each processor with a sink is a pipeline to rebuild on AWS. Listing workspaces works with `Project Read Only`; listing processors needs `Project Stream Processing Manager`. With the minimum key the report says processors were **not checked**, never that there are none.
+
 ### From CloudWatch (`--source ec2`)
 
 - **EC2:** CPU utilization, network in/out
@@ -99,7 +103,7 @@ Requires MongoDB 5.0+. For older versions, run the checks separately against sou
 
 ### Prerequisites
 
-1. **Atlas API key** with `Project Read Only` role (minimum)
+1. **Atlas API key** with `Project Read Only` role (minimum). Add `Project Stream Processing Manager` to inventory Atlas Stream Processing processors (optional; see What Gets Collected)
 2. **Atlas Project ID** (24-character hex string, from the Atlas UI URL)
 3. **Atlas database user** with `atlasAdmin` role (recommended) or `clusterMonitor` + `readAnyDatabase`
 4. **MongoDB connection URI** for the target cluster
@@ -251,7 +255,8 @@ metrics-collector-<timestamp>/
 │   ├── runtime.log
 │   └── <node>_<batch>.json                 # raw Atlas API metrics
 ├── <cluster>.zip                           # 9-10x compressed, one-file handoff
-└── processes.json                          # processes discovered across the project
+├── processes.json                          # processes discovered across the project
+└── stream_processing.json                  # Atlas Stream Processing workspaces and processor sinks
 ```
 
 | File | Description |
@@ -267,6 +272,7 @@ metrics-collector-<timestamp>/
 | `runtime.log` | Full run log |
 | `<node>_<batch>.json` | Raw Atlas API measurements per process and metric batch |
 | `<cluster>.zip` | All of the above bundled, typically 200-500 KB |
+| `stream_processing.json` | Project-level Atlas Stream Processing inventory; also merged into each sizing report as `stream_processing` and summarized in the sizing summary |
 
 ### Cost Estimator CSV columns
 

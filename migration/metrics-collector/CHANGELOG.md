@@ -2,6 +2,27 @@
 
 All notable changes to metrics_collector.py are documented here.
 
+## [2.8.0] — 2026-12-01
+
+### Added — Atlas Stream Processing inventory
+
+Atlas Stream Processing can write change streams straight into Apache Iceberg
+tables with the `$iceberg` stage. A workload that depends on it carries a
+pipeline that DocumentDB has no managed equivalent for, and the sizing output
+did not show it. The Atlas path now lists the project's stream workspaces and,
+for each processor, the stages that send data out of it: `$iceberg` (with
+`mode` and catalog type), `$merge`, `$emit`, `$https`, `$externalFunction`.
+The result goes to `stream_processing.json`, into each sizing report as
+`stream_processing`, and into the sizing summary as an "Atlas Stream
+Processing" section when the project has workspaces.
+
+Listing workspaces needs `Project Read Only`; listing processors needs
+`Project Stream Processing Manager` (Atlas Admin API v2,
+`getGroupStreamProcessors`). With the minimum key the processor list returns
+403, which the report records as "not checked" rather than as zero
+processors. A new `AtlasClient.get_status()` keeps the HTTP status for this,
+because `get()` maps every failure to `None`.
+
 ## [2.7.0] — 2026-11-30
 
 ### Added — `--source onp` for self-managed MongoDB without a cloud API
