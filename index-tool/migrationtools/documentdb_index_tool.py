@@ -15,6 +15,7 @@
 """
 
 import argparse
+import copy
 import errno
 import json
 import logging
@@ -23,7 +24,7 @@ import sys
 import string
 import random
 
-from bson.json_util import dumps
+from bson.json_util import JSONOptions, dumps, loads
 from pymongo import MongoClient
 from pymongo.errors import (ConnectionFailure, OperationFailure, ServerSelectionTimeoutError)
 from collections import OrderedDict
@@ -146,7 +147,11 @@ class DocumentDbIndexTool(IndexToolConstants):
         return mongodb_client
 
     def _get_compatible_metadata(self, metadata, compatibility_issues):
-        compatible_metadata = metadata.copy()
+        """
+        Return a filtered deep copy of metadata with every database, collection and index
+        named in compatibility_issues removed. The caller's metadata is not modified.
+        """
+        compatible_metadata = copy.deepcopy(metadata)
         for db_name in compatibility_issues:
             if self.EXCEEDED_LIMITS in compatibility_issues[db_name]:
                 del compatible_metadata[db_name]
@@ -166,17 +171,30 @@ class DocumentDbIndexTool(IndexToolConstants):
                     del compatible_metadata[db_name][collection_name][
                         self.INDEXES][index_name]
 
-        return metadata
+        return compatible_metadata
 
     def _get_metadata_from_file(self, filepath):
         """
-        Given a path to a metadata file, return the JSON data structure parsed
-        from the contents, formatted.
+        Given a path to a metadata file, return (db_name, collection_name, collection_metadata),
+        or None if the file describes a view. Views have no indexes of their own and are
+        skipped, the same as --dump-indexes skips them.
+
+        Extended JSON is decoded to native types, so canonical mongodump output
+        ({"$numberInt": "1"}, {"$date": ...}) and --dump-indexes output load the same way.
+        OrderedDict keeps compound index key order.
         """
         with open(filepath, 'rt') as metadata_file:
             logging.debug("Getting metadata from file: %s", filepath)
 
-            file_metadata = json.load(metadata_file, object_pairs_hook=OrderedDict)
+            file_metadata = loads(metadata_file.read(),
+                                  json_options=JSONOptions(document_class=OrderedDict))
+
+            # mongodump 100.x writes "type": "view"; older versions only have options.viewOn
+            if (file_metadata.get('type') == 'view' or
+                    'viewOn' in (file_metadata.get(self.OPTIONS) or {})):
+                logging.debug("Skipping view: %s", filepath)
+                return None
+
             collection_metadata = OrderedDict()
             indexes = file_metadata.get(self.INDEXES, None)
 
@@ -203,16 +221,14 @@ class DocumentDbIndexTool(IndexToolConstants):
                     collection_name = thisFileName[0:(len(thisFileName)-len(self.METADATA_FILE_SUFFIX_PATTERN)-1)]
 
             collection_metadata[self.FILE_PATH] = filepath
+            collection_metadata[self.INDEXES] = OrderedDict()
+
+            if self.OPTIONS in file_metadata:
+                collection_metadata[self.OPTIONS] = file_metadata[self.OPTIONS]
 
             for index in indexes:
                 index_name = index.pop(self.INDEX_NAME)
-                if self.INDEXES not in collection_metadata:
-                    collection_metadata[self.INDEXES] = OrderedDict()
                 collection_metadata[self.INDEXES][index_name] = index
-
-                if self.OPTIONS in file_metadata:
-                    collection_metadata[self.OPTIONS] = file_metadata[
-                        self.OPTIONS]
 
             return db_name, collection_name, collection_metadata
 
@@ -300,7 +316,7 @@ class DocumentDbIndexTool(IndexToolConstants):
 
         except Exception:
             logging.exception("Failed to dump indexes from server")
-            sys.exit()
+            sys.exit(1)
 
     def get_metadata(self, start_path):
         """
@@ -316,22 +332,29 @@ class DocumentDbIndexTool(IndexToolConstants):
             if metadata_files == []:
                 logging.error("No metadata files found beneath directory: %s",
                               start_path)
-                sys.exit()
+                sys.exit(1)
 
             logging.debug("Metadata files found: {}%s", metadata_files)
 
             metadata = AutovivifyDict()
 
             for filepath in metadata_files:
-                (db_name, collection_name,
-                 collection_metadata) = self._get_metadata_from_file(filepath)
+                file_result = self._get_metadata_from_file(filepath)
+                if file_result is None:
+                    continue
+                (db_name, collection_name, collection_metadata) = file_result
                 metadata[db_name][collection_name] = collection_metadata
+
+            if not metadata:
+                logging.error("No collection metadata found beneath directory (views are skipped): %s",
+                              start_path)
+                sys.exit(1)
 
             return metadata
 
         except Exception:
             logging.exception("Failed to discover dump indexes")
-            sys.exit()
+            sys.exit(1)
 
     def find_compatibility_issues(self, metadata):
         """Check db, collection and index data in metadata files for compatibility with DocumentDB"""
@@ -449,8 +472,8 @@ class DocumentDbIndexTool(IndexToolConstants):
                                             UNSUPPORTED_INDEX_TYPES_KEY] = key_value
 
                                 # Check for unsupported sort orders
-                                if isinstance(key_value,int) and key_value not in [1,-1]:
-                                    #print("{} | {} | {}".format(type(key_value),key_value,isinstance(key_value,int)))
+                                if (isinstance(key_value, (int, float)) and not isinstance(key_value, bool)
+                                        and key_value not in [1, -1]):
                                     if self.UNSUPPORTED_INDEX_SORT_VALUE not in compatibility_issues[db_name][collection_name][index_name]:
                                         compatibility_issues[db_name][collection_name][index_name][self.UNSUPPORTED_INDEX_SORT_VALUE] = []
                                     compatibility_issues[db_name][collection_name][index_name][self.UNSUPPORTED_INDEX_SORT_VALUE].append("{}:{}".format(index_key_name,key_value))
@@ -495,10 +518,6 @@ class DocumentDbIndexTool(IndexToolConstants):
 
                             if type(index_direction) is float:
                                 index_direction = int(index_direction)
-                            elif type(index_direction) is dict and '$numberInt' in index_direction:
-                                index_direction = int(index_direction['$numberInt'])
-                            elif type(index_direction) is dict and '$numberDouble' in index_direction:
-                                index_direction = int(float(index_direction['$numberDouble']))
 
                             keys_to_create.append((key, index_direction))
 
@@ -509,6 +528,12 @@ class DocumentDbIndexTool(IndexToolConstants):
                                 # fix for current lack of camelCase of dotProduct
                                 if k == 'vectorOptions' and index_options[k].get('similarity','**missing**') == 'dotproduct':
                                     index_options[k]['similarity'] = 'dotProduct'
+
+                    # collation.version is the source server's ICU collator version. A target with a
+                    # different collator rejects it, so let the target use its own.
+                    if isinstance(index_options.get('collation'), dict) and 'version' in index_options['collation']:
+                        index_options['collation'] = OrderedDict(
+                            (k, v) for k, v in index_options['collation'].items() if k != 'version')
 
                     if self.args.dry_run is True:
                         if self.args.skip_id_indexes and index_options[self.INDEX_NAME] == '_id_':
@@ -541,7 +566,7 @@ class DocumentDbIndexTool(IndexToolConstants):
                                         collection_name,
                                         ofe,
                                     )
-                                    sys.exit()
+                                    sys.exit(1)
 
                                 if self.args.skip_incompatible is True:
                                     logging.warning(
@@ -569,7 +594,7 @@ class DocumentDbIndexTool(IndexToolConstants):
             except (ConnectionFailure, ServerSelectionTimeoutError,
                     OperationFailure) as cex:
                 logging.error("Connection to instance failed: %s", cex)
-                sys.exit()
+                sys.exit(1)
 
         # dump indexes from a MongoDB server
         if self.args.dump_indexes is True:
@@ -583,7 +608,7 @@ class DocumentDbIndexTool(IndexToolConstants):
             compatibility_issues = self.find_compatibility_issues(metadata)
         except Exception as ex:
             logging.error("Failed to load collection metadata: %s", ex)
-            sys.exit()
+            sys.exit(1)
 
         # Apply indexes to a DocumentDB instance
         if self.args.restore_indexes is True:
@@ -597,7 +622,7 @@ class DocumentDbIndexTool(IndexToolConstants):
                     logging.error(
                         "force support of 2dsphere indexes by including --support-2dsphere"
                     )
-                    sys.exit()
+                    sys.exit(1)
             else:
                 metadata_to_restore = self._get_compatible_metadata(
                     metadata, compatibility_issues)
@@ -622,10 +647,10 @@ class DocumentDbIndexTool(IndexToolConstants):
             compatible_metadata = self._get_compatible_metadata(
                 metadata, compatibility_issues)
             logging.info(
-                json.dumps(compatible_metadata,
-                           sort_keys=True,
-                           indent=4,
-                           separators=(',', ': ')))
+                dumps(compatible_metadata,
+                      sort_keys=True,
+                      indent=4,
+                      separators=(',', ': ')))
 
 
 def main():

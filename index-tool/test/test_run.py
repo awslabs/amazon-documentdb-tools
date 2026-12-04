@@ -1,0 +1,266 @@
+"""
+  Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+
+  Licensed under the Apache License, Version 2.0 (the "License").
+  You may not use this file except in compliance with the License.
+  A copy of the License is located at
+
+      http://www.apache.org/licenses/LICENSE-2.0
+
+  or in the "license" file accompanying this file. This file is distributed
+  on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either
+  express or implied. See the License for the specific language governing
+  permissions and limitations under the License.
+
+End-to-end tests of DocumentDbIndexTool.run() for --show-issues, --show-compatible and
+--restore-indexes. _get_db_connection is patched to return a FakeConnection, so no server is used.
+"""
+
+import json
+import os
+import unittest
+from unittest import mock
+
+from pymongo.errors import ConnectionFailure, OperationFailure
+
+from .helpers import FakeConnection, ID_INDEX, IndexToolTestCase, fixture_path, write_metadata
+
+TOO_LONG_DB = 'd' * 64
+
+
+class RunTestCase(IndexToolTestCase):
+
+    def setUp(self):
+        super(RunTestCase, self).setUp()
+        self.dump_dir = self.make_temp_dir()
+        # one problem at every level, plus things that should survive filtering
+        write_metadata(self.dump_dir, TOO_LONG_DB, 'coll', [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1'}])
+        write_metadata(self.dump_dir, 'app', 'capped_log', [ID_INDEX], options={'capped': True, 'size': 4096})
+        write_metadata(self.dump_dir, 'app', 'users', [
+            ID_INDEX,
+            {'key': {'email': 1}, 'name': 'email_1', 'unique': True},
+            {'key': {'loc': '2d'}, 'name': 'loc_2d'},
+        ])
+
+    def run_tool(self, connection=None, **arg_overrides):
+        """
+        Run the tool against self.dump_dir. Returns (exit_code, log records). exit_code is None
+        when run() returned normally, otherwise the process exit status sys.exit() would give
+        (sys.exit() with no argument is 0).
+        """
+        tool = self.make_tool(dir=self.dump_dir, **arg_overrides)
+        exit_code = None
+        with mock.patch.object(tool, '_get_db_connection', return_value=connection), \
+                self.assertLogs(level='INFO') as logs:
+            try:
+                tool.run()
+            except SystemExit as exit_:
+                exit_code = 0 if exit_.code is None else exit_.code
+        return exit_code, logs.records
+
+    @staticmethod
+    def last_json(records):
+        return json.loads(records[-1].getMessage())
+
+
+class TestShowCommands(RunTestCase):
+
+    def test_show_issues_reports_every_level(self):
+        exit_code, records = self.run_tool(show_issues=True)
+
+        self.assertEqual(exit_code, 0)
+        issues = self.last_json(records)
+        self.assertEqual(sorted(issues), ['app', TOO_LONG_DB])
+        self.assertIn('exceeded_limits', issues[TOO_LONG_DB])
+        self.assertIn('unsupported_collection_options', issues['app']['capped_log'])
+        self.assertEqual(list(issues['app']['users']), ['loc_2d'])
+
+    def test_show_issues_with_no_issues(self):
+        self.dump_dir = self.make_temp_dir()
+        write_metadata(self.dump_dir, 'app', 'users', [ID_INDEX])
+
+        exit_code, records = self.run_tool(show_issues=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(records[-1].getMessage(), 'No incompatibilities found.')
+
+    def test_show_compatible_excludes_incompatible_database_issue_244(self):
+        exit_code, records = self.run_tool(show_compatible=True)
+
+        self.assertIsNone(exit_code)
+        compatible = self.last_json(records)
+        self.assertNotIn(TOO_LONG_DB, compatible)
+        self.assertEqual(sorted(compatible), ['app'])
+        self.assertEqual(sorted(compatible['app']), ['users'])
+        self.assertEqual(sorted(compatible['app']['users']['indexes']), ['_id_', 'email_1'])
+
+
+    def test_show_compatible_with_dates_in_partial_filter(self):
+        """Decoded extended JSON can hold datetimes, which plain json.dumps can't print."""
+        self.dump_dir = self.make_temp_dir()
+        write_metadata(self.dump_dir, 'app', 'events', [ID_INDEX, {
+            'key': {'at': 1}, 'name': 'recent',
+            'partialFilterExpression': {'at': {'$gt': {'$date': '2024-01-01T00:00:00Z'}}}}])
+
+        exit_code, records = self.run_tool(show_compatible=True)
+
+        self.assertIsNone(exit_code)
+        compatible = self.last_json(records)
+        self.assertIn('$date', compatible['app']['events']['indexes']['recent']['partialFilterExpression']['at']['$gt'])
+
+
+class TestErrorExitCodes(RunTestCase):
+    """Errors must exit non-zero so scripts can detect them; normal completion exits 0."""
+
+    def test_unreadable_metadata_exits_1(self):
+        self.dump_dir = self.make_temp_dir()
+        write_metadata(self.dump_dir, 'app', 'users', [ID_INDEX])
+        with open(os.path.join(self.dump_dir, 'app', 'broken.metadata.json'), 'wt') as metadata_file:
+            metadata_file.write('{not json')
+
+        for flags in [dict(show_issues=True), dict(show_compatible=True), dict(restore_indexes=True)]:
+            with self.subTest(**flags):
+                exit_code, _records = self.run_tool(FakeConnection(), **flags)
+                self.assertEqual(exit_code, 1)
+
+    def test_empty_directory_exits_1(self):
+        self.dump_dir = self.make_temp_dir()
+        exit_code, records = self.run_tool(show_issues=True)
+        self.assertEqual(exit_code, 1)
+        self.assertIn('No metadata files found', records[-1].getMessage())
+
+    def test_only_views_exits_1(self):
+        self.dump_dir = self.make_temp_dir()
+        os.makedirs(os.path.join(self.dump_dir, 'app'))
+        with open(os.path.join(self.dump_dir, 'app', 'v.metadata.json'), 'wt') as metadata_file:
+            json.dump({'options': {'viewOn': 'users', 'pipeline': []}, 'indexes': [], 'type': 'view'}, metadata_file)
+
+        exit_code, records = self.run_tool(show_issues=True)
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn('views are skipped', records[-1].getMessage())
+
+    def test_dump_failure_exits_1(self):
+        class BrokenAdmin(object):
+            def command(self, *_args, **_kwargs):
+                raise OperationFailure('not authorized', code=13)
+
+        class BrokenConnection(object):
+            admin = BrokenAdmin()
+
+        exit_code, records = self.run_tool(BrokenConnection(), dump_indexes=True, uri='mongodb://unused')
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn('Failed to dump indexes from server', '\n'.join(r.getMessage() for r in records))
+
+    def test_collection_limit_exits_1(self):
+        self.dump_dir = self.make_temp_dir()
+        write_metadata(self.dump_dir, 'app', 'users', [{'key': {'a': 1}, 'name': 'a_1'}])
+        message = 'Too many collections, maximum allowed 100000'
+        connection = FakeConnection(failures={'a_1': OperationFailure(message, code=100005, details={'errmsg': message})})
+
+        exit_code, _records = self.run_tool(connection, restore_indexes=True, skip_incompatible=True)
+
+        self.assertEqual(exit_code, 1)
+
+    def test_skipped_indexes_still_exit_0(self):
+        """With --skip-incompatible, an index the target rejects is a warning, not an error."""
+        self.dump_dir = self.make_temp_dir()
+        write_metadata(self.dump_dir, 'app', 'users', [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1'}])
+        connection = FakeConnection(failures={'a_1': OperationFailure('nope', code=67, details={'errmsg': 'nope'})})
+
+        exit_code, _records = self.run_tool(connection, restore_indexes=True, skip_incompatible=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(connection.created(), {('app', 'users', '_id_'), ('app', 'users', 'a_1')})
+
+
+class TestRealMongodump(RunTestCase):
+    """Unmodified mongodump 100.20.1 output from MongoDB 8.0, including a view."""
+
+    def setUp(self):
+        super(TestRealMongodump, self).setUp()
+        self.dump_dir = fixture_path('mongodump_100')
+
+    def test_show_issues(self):
+        exit_code, records = self.run_tool(show_issues=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(self.last_json(records),
+                         {'app': {'users': {'z_2': {'unsupported_index_sort_value': ['z:2']}}}})
+
+    def test_restore_with_skip_incompatible(self):
+        connection = FakeConnection()
+
+        exit_code, _records = self.run_tool(connection, restore_indexes=True, skip_incompatible=True)
+
+        self.assertEqual(exit_code, 0)
+        calls = {(coll, opts['name']): (keys, opts) for (_db, coll, keys, opts) in connection.create_index_calls}
+        self.assertEqual(sorted(calls), [
+            ('empty', '_id_'), ('users', '_id_'), ('users', 'a_1_b_-1'), ('users', 'created_1'),
+            ('users', 'email_1'), ('users', 'n_1'), ('users', 'title_text_body_text')])
+        self.assertEqual(calls[('users', 'a_1_b_-1')][0], [('a', 1), ('b', -1)])
+        self.assertEqual(calls[('users', 'email_1')][1], {'name': 'email_1', 'unique': True})
+        self.assertEqual(calls[('users', 'created_1')][1], {'name': 'created_1', 'expireAfterSeconds': 3600})
+        self.assertEqual(calls[('users', 'n_1')][1],
+                         {'name': 'n_1', 'partialFilterExpression': {'n': {'$gt': 5}}})
+        self.assertEqual(calls[('users', 'title_text_body_text')],
+                         ([('body', 'text'), ('title', 'text')],
+                          {'name': 'title_text_body_text', 'weights': {'body': 1, 'title': 10}}))
+
+
+class TestRestoreCommand(RunTestCase):
+
+    def test_skip_incompatible_restores_only_compatible_indexes_issue_244(self):
+        connection = FakeConnection()
+
+        exit_code, _records = self.run_tool(connection, restore_indexes=True, skip_incompatible=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(connection.created(), {('app', 'users', '_id_'), ('app', 'users', 'email_1')})
+
+    def test_incompatibilities_without_skip_incompatible_stop_before_restoring(self):
+        connection = FakeConnection()
+
+        exit_code, records = self.run_tool(connection, restore_indexes=True)
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(connection.create_index_calls, [])
+        self.assertIn('--skip-incompatible not specified', '\n'.join(r.getMessage() for r in records))
+
+    def test_restore_everything_when_compatible(self):
+        self.dump_dir = self.make_temp_dir()
+        write_metadata(self.dump_dir, 'app', 'users', [ID_INDEX, {'key': {'email': 1}, 'name': 'email_1'}])
+        write_metadata(self.dump_dir, 'app', 'orders', [ID_INDEX])
+        connection = FakeConnection()
+
+        exit_code, _records = self.run_tool(connection, restore_indexes=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(connection.created(), {
+            ('app', 'users', '_id_'), ('app', 'users', 'email_1'), ('app', 'orders', '_id_')})
+
+    def test_dry_run_creates_nothing(self):
+        connection = FakeConnection()
+
+        exit_code, records = self.run_tool(connection, restore_indexes=True, skip_incompatible=True, dry_run=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(connection.create_index_calls, [])
+        attempted = [r.getMessage() for r in records if 'would attempt to add index' in r.getMessage()]
+        self.assertEqual(sorted(attempted), [
+            '(dry run) app.users: would attempt to add index: _id_',
+            '(dry run) app.users: would attempt to add index: email_1',
+        ])
+
+    def test_connection_failure_exits(self):
+        tool = self.make_tool(dir=self.dump_dir, restore_indexes=True)
+        with mock.patch.object(tool, '_get_db_connection', side_effect=ConnectionFailure('refused')), \
+                self.assertLogs(level='ERROR') as logs, self.assertRaises(SystemExit) as exit_:
+            tool.run()
+        self.assertEqual(exit_.exception.code, 1)
+        self.assertIn('Connection to instance failed', '\n'.join(logs.output))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -140,7 +140,7 @@ python3 migrationtools/documentdb_index_tool.py --show-compatible --dir index_ex
 | `unsupported_index_types` | The index is `2d`, `2dsphere`, `geoHaystack`, or `hashed`. | The index. |
 | `unsupported_index_options` | The index uses the `storageEngine` or `dropDuplicates` option. | The index. |
 | `unsupported_index_sort_value` | A key's sort order is a number other than `1` or `-1`. | The index. |
-| `exceeded_limits` | A name or index exceeds an Amazon DocumentDB limit (see below). | The index, or the whole collection if the collection name or namespace is too long. A database name that's too long is reported but not skipped, so the target rejects it during restore. |
+| `exceeded_limits` | A name or index exceeds an Amazon DocumentDB limit (see below). | The index, or the whole collection if the collection name or namespace is too long, or the whole database if the database name is too long. |
 
 The `exceeded_limits` checks are:
 - Database name longer than 63 characters
@@ -149,7 +149,7 @@ The `exceeded_limits` checks are:
 - More than 32 keys in a compound index
 - Text indexes that include non-text fields (for example `{title: "text", category: 1}`)
 
-The tool doesn't know which Amazon DocumentDB version you're restoring to, and these checks are the same for every version. Some name-length limits differ by version: for example, Amazon DocumentDB 5.0 and later allow `<database>.<collection>` up to 255 characters, while 4.0 and earlier allow collection names of only 57 characters. Compare names close to these limits against [Amazon DocumentDB quotas](https://docs.aws.amazon.com/documentdb/latest/developerguide/limits.html) for your version. Support for some index features also varies by version. For example, wildcard indexes (`$**`) require Amazon DocumentDB 8.0.3 or later and aren't reported as issues (see [Supported MongoDB APIs, operations, and data types](https://docs.aws.amazon.com/documentdb/latest/developerguide/mongo-apis.html)). If the target rejects an index during restore, the tool logs the reason and moves on when `--skip-incompatible` is used.
+The tool doesn't know which Amazon DocumentDB version you're restoring to, and these checks are the same for every version. Some name-length limits differ by version: for example, Amazon DocumentDB 5.0 and later allow `<database>.<collection>` up to 255 characters, while 4.0 and earlier allow collection names of only 57 characters. Compare names close to these limits against [Amazon DocumentDB quotas](https://docs.aws.amazon.com/documentdb/latest/developerguide/limits.html) for your version. Support for some index features also varies by version. For example, wildcard indexes (`$**`) require Amazon DocumentDB 8.0.3 or later and aren't reported as issues (see [Supported MongoDB APIs, operations, and data types](https://docs.aws.amazon.com/documentdb/latest/developerguide/mongo-apis.html)). Collations are another example: Amazon DocumentDB 8.0 supports indexes with a `collation`, and 5.0 rejects them. MongoDB records its own collator version in each collation (for example `"version": "57.1"`), and the restore leaves that out so the target uses its own. If the target rejects an index during restore, the tool logs the reason and moves on when `--skip-incompatible` is used.
 
 #### 2dsphere indexes
 
@@ -210,8 +210,7 @@ python3 migrationtools/documentdb_index_tool.py --show-issues --dir /path/to/dum
 ```
 
 - The backup must be an uncompressed directory dump. Backups taken with `--gzip` (`.metadata.json.gz` files) or `--archive` aren't supported.
-- If the backup contains views, delete their `.metadata.json` files first (they contain `"type":"view"`). Otherwise the tool exits with `Failed to load collection metadata: 'indexes'`.
-- To **restore** indexes, export them with `--dump-indexes` (Step 1) rather than using `mongodump` output. Current versions of `mongodump` write numbers in a format (`{"$numberInt": "1"}`) that the restore step doesn't handle, so every index fails to create.
+- You can also restore indexes from a `mongodump` backup with `--restore-indexes`, the same way as from a `--dump-indexes` export.
 
 ## Command-line reference
 
@@ -242,7 +241,7 @@ Options:
 | `--debug` | Print detailed progress information. |
 | `--skip-python-version-check` | Run on an older Python version than the tool supports. |
 
-The tool exits with code `0` even when it reports compatibility issues or stops because of an error, so check its output rather than its exit code in scripts.
+The tool exits with code `1` when it stops because of an error: it can't connect, can't read the export files or finds none, `--restore-indexes` finds incompatible indexes or the target rejects an index and `--skip-incompatible` isn't set, or the target reaches its collection limit. Invalid command-line arguments exit with code `2`. Otherwise it exits with `0`. Reporting compatibility issues with `--show-issues`, and skipping indexes with `--skip-incompatible`, aren't errors.
 
 ## Running with Docker
 
@@ -258,6 +257,8 @@ To connect to Amazon DocumentDB with TLS from the container, put `global-bundle.
 ## Contributing
 
 Contributions are always welcome! See the [contributing page](https://github.com/awslabs/amazon-documentdb-tools/blob/master/CONTRIBUTING.md) for ways to get involved.
+
+To run the tests, see [test/README.md](test/README.md).
 
 ## License
 
