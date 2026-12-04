@@ -169,12 +169,27 @@ Because of the settings at the top, the file won't import cleanly as a single ta
 | `sizeGB` | Total uncompressed size of the documents, in GB. |
 | `storageGB` | Storage the collection currently uses, in GB. |
 | `existingCompRatio` | `sizeGB` divided by `storageGB`: the compression the collection already gets. On MongoDB this reflects WiredTiger storage compression, so it isn't directly comparable to Amazon DocumentDB. Small collections can show very large or very small values, because storage is allocated in blocks. |
-| `compEnabled` | `Y/<threshold>` if Amazon DocumentDB compression is already turned on for the collection, where `<threshold>` is the minimum document size in bytes that gets compressed. Empty if compression is off, or the source is MongoDB. This column doesn't show which algorithm (LZ4 or Zstd) the collection uses. To check, run `db.<collection>.stats().compression` and look at the `algorithm` field. |
+| `compEnabled` | The compression the collection already uses, as reported by the server. See [The compEnabled column](#the-compenabled-column). |
 | `minSample`, `maxSample`, `avgSample` | Smallest, largest, and average size in bytes of the sampled documents, measured as JSON text. |
 | `minComp`, `maxComp`, `avgComp` | Smallest, largest, and average size in bytes of the sampled documents after compression. |
 | `projectedCompRatio` | `avgDocSize` divided by `avgComp`. The estimated compressibility of the collection. |
 | `exceptions` | `1` if an error stopped sampling for this collection early (the row then covers only the documents read before the error), otherwise `0`. |
 | `compTime(ms)` | Total time spent compressing the sampled documents, in milliseconds. Use it to compare the CPU cost of compressors. |
+
+### The compEnabled column
+
+`compEnabled` shows the collection's current compression settings, built from the `collStats` output. Values are separated by `/`.
+
+| Value | Source | Meaning |
+|---|---|---|
+| `Y/lz4/2032` | Amazon DocumentDB 5.0 and 8.0 | Compression is on, using LZ4. Documents larger than 2,032 bytes (the threshold) are compressed. |
+| `Y/zstd/128/dict` | Amazon DocumentDB 8.0 | Compression is on, using Zstd with a threshold of 128 bytes. `dict` means Amazon DocumentDB has trained a compression dictionary for the collection. |
+| `Y/zstd/128/nodict` | Amazon DocumentDB 8.0 | As above, but no dictionary is in use yet. Amazon DocumentDB trains a dictionary after the collection has at least 100 documents. |
+| `.../ratio=2.11` | Amazon DocumentDB 8.0.3 and later | Appended when the server reports [compressor statistics](https://docs.aws.amazon.com/documentdb/latest/developerguide/doc-compression.html#doc-compression-compressor-stats) for at least one compressed document. It's the ratio achieved on the documents the compressor has processed since compression was turned on, not on the whole collection. |
+| `N` | Amazon DocumentDB 5.0 and 8.0 | Compression is off for the collection. |
+| `wiredTiger/snappy` | MongoDB | The WiredTiger block compressor the collection uses: `snappy`, `zlib`, `zstd`, or `none`. WiredTiger compresses storage blocks rather than individual documents, so this setting doesn't map to Amazon DocumentDB compression. |
+| `wiredTiger/snappy\|wiredTiger/zstd` | MongoDB sharded cluster | The shards use different block compressors for the collection. Each distinct value is listed, separated by `\|`. |
+| (empty) | Amazon DocumentDB 3.6, 4.0, and elastic clusters; open source DocumentDB | The server doesn't report collection compression. Amazon DocumentDB 3.6, 4.0, and elastic clusters don't support compression. Open source DocumentDB compresses large documents with PostgreSQL TOAST compression, a server-wide setting that isn't visible through the MongoDB API. |
 
 ### Next steps
 

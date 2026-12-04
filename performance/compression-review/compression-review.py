@@ -9,6 +9,50 @@ import bz2
 import lzma
 import zstandard as zstd
 import zlib
+import re
+
+
+def describeOneCompression(stats):
+    # Amazon DocumentDB 5.0+ reports a "compression" document, for example
+    #   5.0   {"enable": true, "threshold": 2032, "algorithm": "lz4"}
+    #   8.0   {"enable": true, "threshold": 128, "algorithm": "zstd", "usingDictionary": true,
+    #          "compressor_stats": {..., "compression_operations": n, "compression_ratio": r}}
+    # Amazon DocumentDB 3.6/4.0 and open source DocumentDB don't report compression.
+    compression = stats.get('compression')
+    if isinstance(compression, dict) and 'enable' in compression:
+        if not compression['enable']:
+            return 'N'
+        parts = ['Y']
+        if compression.get('algorithm'):
+            parts.append(str(compression['algorithm']))
+        if compression.get('threshold') is not None:
+            parts.append(str(compression['threshold']))
+        if 'usingDictionary' in compression:
+            parts.append('dict' if compression['usingDictionary'] else 'nodict')
+        compressorStats = compression.get('compressor_stats')
+        if isinstance(compressorStats, dict) and compressorStats.get('compression_operations', 0) > 0 and compressorStats.get('compression_ratio') is not None:
+            parts.append('ratio={:.2f}'.format(float(compressorStats['compression_ratio'])))
+        return '/'.join(parts)
+
+    # MongoDB reports the WiredTiger block compressor (none, snappy, zlib, zstd) in the creation string
+    wiredTiger = stats.get('wiredTiger')
+    if isinstance(wiredTiger, dict) and isinstance(wiredTiger.get('creationString'), str):
+        match = re.search(r'(?:^|,)block_compressor=([^,]*)', wiredTiger['creationString'])
+        if match:
+            return 'wiredTiger/{}'.format(match.group(1) or 'none')
+
+    return ''
+
+
+def describeCompression(collStats):
+    # sharded collections report each shard separately (MongoDB mongos copies one shard's
+    # storage details to the top level, so the per-shard values are the reliable ones)
+    shards = collStats.get('shards')
+    if isinstance(shards, dict) and shards:
+        shardDescriptions = sorted(set(describeOneCompression(s) for s in shards.values() if isinstance(s, dict)) - {''})
+        if shardDescriptions:
+            return '|'.join(shardDescriptions)
+    return describeOneCompression(collStats)
 
 
 def createDictionary(appConfig, databaseName, collectionName, client):
@@ -87,16 +131,8 @@ def getData(appConfig):
                 collectionAvgObjSize = int(collStats.get('avgObjSize',0))
                 collectionSizeGB = collStats['size']/gbDivisor
                 collectionStorageSizeGB = collStats['storageSize']/gbDivisor
-                # check if compression is enabled
-                compressionInfo = collStats.get('compression',{'enable':False,'threshold':-1})
-                compressionEnabled = compressionInfo.get('enable',False)
-                compressionThreshold = compressionInfo.get('threshold',0)
-                if compressionEnabled:
-                    #compressionEnabledString = 'Y'
-                    compCsvString = "{}/{}".format('Y',compressionThreshold)
-                else:
-                    #compressionEnabledString = 'N'
-                    compCsvString = ""
+                # describe the existing compression settings
+                compCsvString = describeCompression(collStats)
 
 
                 numExceptions = 0
