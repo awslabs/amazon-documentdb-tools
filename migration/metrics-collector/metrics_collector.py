@@ -55,7 +55,7 @@ from urllib.parse import quote
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.9.0"
+__version__ = "2.9.1"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -2811,66 +2811,13 @@ def generate_sizing_csv(uri, collstats, all_metrics, pct, output_dir):
         print(f"WARNING: Cannot connect to MongoDB: {e} -- skipping CSV")
         return None
 
-    # Try loading compression-review module
+    # Compression: run awslabs compression-review as a subprocess with its own
+    # flags (same pattern as compat-tool and index-tool). Before 2.9.1 it was
+    # imported only if a lookup found it, and the README install never did, so
+    # every run used the 100-document fallback without saying so in any file.
     comp_data = {}
-    try:
-        import importlib.util
-        # Search all three known locations rather than only script_dir.parent.
-        # A script living in a home directory made parent.parent == /home, so
-        # this silently fell through to the ratio fallback below -- which before
-        # 2.5.0 was WiredTiger's on-disk ratio and oversized the target.
-        # auto_clone is off: degrade gracefully mid-sizing rather than clone.
-        try:
-            comp_script = _resolve_documentdb_tool(
-                ("performance", "compression-review", "compression-review.py"),
-                auto_clone=False)
-        except RuntimeError:
-            comp_script = None
-        if comp_script is not None:
-            spec = importlib.util.spec_from_file_location("compression_review", str(comp_script))
-            comp_mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(comp_mod)
-            server_alias = f"sizing-{os.getpid()}"
-            app_config = {
-                'uri': uri, 'serverAlias': server_alias, 'sampleSize': 1000,
-                'compressor': 'zstd-3-dict', 'dictionarySampleSize': 100, 'dictionarySize': 4096,
-            }
-            print("Running compression analysis (zstd-3-dict)...")
-            # compression-review writes its CSV to the current working directory.
-            # When the tool is launched from a CWD the running user cannot write
-            # (SSM Send-Command, cron, a systemd unit), getData() raises
-            # PermissionError and the run silently falls back to the per-collection
-            # ratio path. Run it inside a temp directory so the result does not
-            # depend on how the operator invoked the tool.
-            import glob, tempfile
-            _prev_cwd = os.getcwd()
-            _tmp_ctx = tempfile.TemporaryDirectory(prefix="metrics_collector_comp_")
-            try:
-                os.chdir(_tmp_ctx.name)
-                comp_mod.getData(app_config)
-                csv_files = sorted(glob.glob(f"{server_alias}-*-compression-review.csv"),
-                                   key=os.path.getmtime)
-                csv_files = [os.path.abspath(f) for f in csv_files]
-            finally:
-                os.chdir(_prev_cwd)
-            if csv_files:
-                with open(csv_files[-1]) as f:
-                    lines = f.readlines()
-                    header_idx = next((i for i, l in enumerate(lines) if l.startswith("dbName")), None)
-                    if header_idx is not None:
-                        reader = csv.DictReader(lines[header_idx:])
-                        for row in reader:
-                            try:
-                                key = f"{row['dbName']}.{row['collName']}"
-                                comp_data[key] = float(row['projectedCompRatio'])
-                            except (KeyError, ValueError):
-                                pass
-                print(f"  Compression ratios for {len(comp_data)} collections")
-            _tmp_ctx.cleanup()
-        else:
-            print(f"  compression-review.py not found -- falling back to this tool's own zstd sample per collection (or {DEFAULT_ZSTD_RATIO}x default)")
-    except Exception as e:
-        print(f"  Compression analysis failed ({e}) -- falling back to this tool's own zstd sample per collection (or {DEFAULT_ZSTD_RATIO}x default)")
+    with _Step("compression-review (zstd-3-dict, 1000-doc sample)"):
+        comp_data = _run_compression_review(uri)
 
     # Build CSV
     csv_dir = output_dir / _URI_CLUSTER_NAME if _URI_CLUSTER_NAME else output_dir
@@ -2888,6 +2835,7 @@ def generate_sizing_csv(uri, collstats, all_metrics, pct, output_dir):
 
     csv_path = csv_dir / "cost-estimator.csv"
     sl_no = 0
+    ratio_sources = {}
     with open(csv_path, 'w', newline='') as f:
         w = csv.writer(f)
         # Header must match migration/sizing-tool/sizing.py byte for byte. Both
@@ -2961,11 +2909,17 @@ def generate_sizing_csv(uri, collstats, all_metrics, pct, output_dir):
                 # value below 1 claims compression inflated the data, which the
                 # estimator rejects outright, so those rows blocked the whole upload.
                 ratio = comp_data.get(ns)
+                ratio_src = "compression-review"
                 if not ratio or ratio < 1.0:
                     sampled = (ns_entry.get("zstd_compression") or {}).get("ratio")
                     ratio = sampled if sampled and sampled >= 1.0 else None
+                    ratio_src = "collector-zstd-sample-100"
                 if not ratio or ratio < 1.0:
                     ratio = DEFAULT_ZSTD_RATIO
+                    ratio_src = "default"
+                ratio_sources[ratio_src] = ratio_sources.get(ratio_src, 0) + 1
+                if ratio_src != "compression-review":
+                    _log(f"compression ratio for {ns}: {ratio_src} ({ratio})", "warning")
 
                 # Working set from WiredTiger cache access patterns
                 data_working_set_pct = ws.get("data_working_set_pct", 10)
@@ -3018,6 +2972,11 @@ def generate_sizing_csv(uri, collstats, all_metrics, pct, output_dir):
 
     client.close()
     print(f"Cost Estimator CSV: {csv_path} ({sl_no} collections)")
+    if ratio_sources:
+        _src = ", ".join(f"{k} {v}" for k, v in sorted(ratio_sources.items()))
+        print(f"  Compression_Ratio source per collection: {_src}")
+        if set(ratio_sources) - {"compression-review"}:
+            print("  WARNING: some ratios are not from compression-review; see runtime.log for each collection")
     return csv_path
 
 
@@ -5077,6 +5036,72 @@ def _write_index_specs(cdir):
         _log(f"index_specs.json write failed: {e}", "error")
 
 
+def _run_compression_review(uri, timeout=3600):
+    """Run performance/compression-review/compression-review.py against `uri`
+    and return {"db.coll": projectedCompRatio}. Raises on any failure so the
+    caller's _Step records it (exit code 2, listed in the summary); the CSV then
+    uses the fallback ratio and says so per collection."""
+    import glob, tempfile
+    comp_script = _resolve_documentdb_tool(
+        ("performance", "compression-review", "compression-review.py"))
+    server_alias = f"sizing-{os.getpid()}"
+    cmd = [sys.executable, str(comp_script), "--uri", uri,
+           "--server-alias", server_alias, "--sample-size", "1000",
+           "--compressor", "zstd-3-dict", "--dictionary-sample-size", "100",
+           "--dictionary-size", "4096"]
+    print("Running compression-review (zstd-3-dict, 1000-doc sample)...")
+    # compression-review writes its CSV to the current working directory, which
+    # may not be writable (SSM Send-Command, cron): run it in a temp directory.
+    with tempfile.TemporaryDirectory(prefix="metrics_collector_comp_") as tmp:
+        try:
+            r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # TimeoutExpired's message carries the full command line, --uri
+            # password included: raise without it.
+            raise RuntimeError(f"compression-review did not finish in {timeout} s") from None
+        if r.returncode != 0:
+            tail = re.sub(r'://([^:/@]+):([^@]+)@', r'://\1:***@', (r.stderr or r.stdout).strip())[-600:]
+            raise RuntimeError(f"compression-review exited {r.returncode}: {tail}")
+        csv_files = sorted(glob.glob(os.path.join(tmp, f"{server_alias}-*-compression-review.csv")),
+                           key=os.path.getmtime)
+        if not csv_files:
+            raise RuntimeError("compression-review wrote no CSV")
+        comp_data = {}
+        with open(csv_files[-1]) as f:
+            lines = f.readlines()
+        header_idx = next((i for i, l in enumerate(lines) if l.startswith("dbName")), None)
+        if header_idx is None:
+            raise RuntimeError("compression-review CSV has no dbName header")
+        for row in csv.DictReader(lines[header_idx:]):
+            try:
+                comp_data[f"{row['dbName']}.{row['collName']}"] = float(row['projectedCompRatio'])
+            except (KeyError, ValueError):
+                pass
+    print(f"  compression-review: ratios for {len(comp_data)} collections")
+    _log(f"compression-review: {len(comp_data)} collections from {comp_script}")
+    return comp_data
+
+
+def _finish_with_step_summary():
+    """Print the partial-success summary and exit 2 if any _Step failed, else
+    print Done. Shared by every source (before 2.9.1 the ec2/onp path returned
+    from main() first, so a failed step still exited 0)."""
+    if _Step.any_failed():
+        failed = _Step.failures()
+        print(f"\n{'='*60}")
+        print(f"COMPLETED WITH PARTIAL SUCCESS -- {len(failed)} step(s) failed:")
+        for label, err in failed:
+            print(f"  * {label}: {err}")
+        print(f"{'='*60}")
+        print(f"The raw sizing-report.json and per-node metric JSONs were still")
+        print(f"produced (or the run would have aborted much earlier). See runtime.log")
+        print(f"for the full stack traces and rerun after addressing the failures.")
+        print("\nDone (partial success).")
+        sys.exit(2)
+
+    print("\nDone!")
+
+
 def _resolve_documentdb_tool(subpath, auto_clone=True):
     """Locate a script inside amazon-documentdb-tools, cloning the repo if it
     is not already present.
@@ -5088,8 +5113,19 @@ def _resolve_documentdb_tool(subpath, auto_clone=True):
     Raises RuntimeError with remediation on failure rather than returning None,
     so the caller's _Step records a real error instead of a silent skip.
     """
-    script_dir = Path(__file__).parent
-    for base in (script_dir.parent / "amazon-documentdb-tools",
+    script_dir = Path(__file__).resolve().parent
+    # The README install runs this script from inside its own clone
+    # (<repo>/migration/metrics-collector/), so the enclosing repo comes first.
+    # Before 2.9.1 it was not searched: compression-review was never found and
+    # compat-tool / index-tool triggered a second clone inside this directory.
+    # Trust the enclosing directory only when it is this tool's own checkout:
+    # a git work tree with this script at migration/metrics-collector/. A file
+    # planted two levels up (for example under /tmp) must not receive the URI.
+    enclosing = script_dir.parent.parent
+    is_own_checkout = ((enclosing / ".git").exists()
+                       and script_dir == enclosing / "migration" / "metrics-collector")
+    for base in ((enclosing,) if is_own_checkout else ()) + (
+                 script_dir.parent / "amazon-documentdb-tools",
                  script_dir / "amazon-documentdb-tools",
                  Path("amazon-documentdb-tools")):
         cand = base.joinpath(*subpath)
@@ -5464,8 +5500,8 @@ def _ec2_run_compat_scan(uri, output_dir, cluster_name, hostnames, primary_host=
     preflight) instead of re-running hello.
     """
     with _Timer("run_compat_scan"):
-        # Shared resolver: searches script_dir.parent, script_dir and CWD, and
-        # clones into script_dir when absent. Raises with remediation on failure.
+        # Shared resolver: searches the enclosing repo, script_dir.parent, script_dir
+        # and CWD, and clones into script_dir when absent. Raises with remediation on failure.
         compat_script = _resolve_documentdb_tool(("compat-tool", "compat.py"))
 
         from urllib.parse import urlparse as _urlparse
@@ -5922,10 +5958,12 @@ def main():
     if args.source == "ec2":
         ctx = _ec2_preflight(args)
         _ec2_collect_pipeline(args, ctx)
+        _finish_with_step_summary()
         return
     if args.source == "onp":
         ctx = _onp_preflight(args)
         _ec2_collect_pipeline(args, ctx)
+        _finish_with_step_summary()
         return
 
     # From here on, args.source == "atlas" — original v2.0.3 flow preserved unchanged.
@@ -6032,8 +6070,8 @@ def main():
             else:
                 # Step 2: Find compat-tool
                 # Locate (and clone if needed) amazon-documentdb-tools via the
-                # shared resolver. It searches script_dir.parent, script_dir and
-                # CWD, and clones into script_dir -- not script_dir.parent, which
+                # shared resolver. It searches the enclosing repo, script_dir.parent,
+                # script_dir and CWD, and clones into script_dir -- not script_dir.parent, which
                 # is /home for a script in a home directory and is not writable.
                 compat_script = _resolve_documentdb_tool(("compat-tool", "compat.py"))
 
@@ -6351,20 +6389,7 @@ def main():
     # point they succeeded, and any failures below are strictly downstream
     # artifact-generation steps. Exit non-zero (2) so shell scripts / CI can
     # distinguish "completed cleanly" from "completed with missing artifacts".
-    if _Step.any_failed():
-        failed = _Step.failures()
-        print(f"\n{'='*60}")
-        print(f"COMPLETED WITH PARTIAL SUCCESS -- {len(failed)} step(s) failed:")
-        for label, err in failed:
-            print(f"  * {label}: {err}")
-        print(f"{'='*60}")
-        print(f"The raw sizing-report.json and per-node metric JSONs were still")
-        print(f"produced (or the run would have aborted much earlier). See runtime.log")
-        print(f"for the full stack traces and rerun after addressing the failures.")
-        print("\nDone (partial success).")
-        sys.exit(2)
-
-    print("\nDone!")
+    _finish_with_step_summary()
 
 
 if __name__ == "__main__":

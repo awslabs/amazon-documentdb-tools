@@ -2,6 +2,42 @@
 
 All notable changes to metrics_collector.py are documented here.
 
+## [2.9.1] — 2026-12-08
+
+### Fixed — compression-review and the tool lookup
+
+- The README install runs this script from inside its clone of
+  amazon-documentdb-tools, but the tool lookup did not search that clone. So
+  compression-review was not found on a first run (or on any run without
+  `--compat`), and the cost estimator CSV used this tool's own 100-document
+  zstd sample without saying so in any file. compat-tool and index-tool were
+  found only after a second clone of the repo inside
+  `migration/metrics-collector/`. The lookup now searches the enclosing repo
+  first, so the clone you installed is the one that runs. It trusts that
+  directory only when it is a git checkout with this script at
+  `migration/metrics-collector/`.
+- compression-review now runs as a subprocess with its own flags
+  (`--sample-size 1000 --compressor zstd-3-dict --dictionary-sample-size 100
+  --dictionary-size 4096`), the same way compat-tool and index-tool run, and
+  clones the repo if it is absent. It was imported in-process before.
+- A compression-review failure is now a failed step: the run exits 2 and the
+  summary names it. The CSV still uses the fallback ratio, the run prints how
+  many collections used each source, and `runtime.log` names each collection
+  that did not use compression-review.
+- `--source ec2` and `--source onp` now exit 2 when a step fails, and print
+  the partial-success summary. `main()` returned before that summary on these
+  sources, so a failed step still exited 0 (the README exit codes apply to
+  every source).
+- A compression-review timeout reports the time limit only; the command line,
+  which carries the `--uri` password, is not in the message.
+- README: the `--uri` passed to compat-tool, index-tool and compression-review
+  is visible in the process list; the README now says so and recommends a
+  read-only user. The index-review row no longer says the second run gives
+  per-collection operation counts on MongoDB (they read 0 there).
+- `requirements.txt` adds `lz4==4.4.5`: compression-review imports it at
+  startup, so without it compression-review could not run from a collector
+  install (before 2.9.1 this failure was also silent).
+
 ## [2.9.0] — 2026-12-01
 
 ### Added — Stream Processing sources

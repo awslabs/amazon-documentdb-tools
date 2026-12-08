@@ -2,7 +2,7 @@
 
 Collects capacity metrics from a MongoDB deployment and produces a sizing package for migrating to Amazon DocumentDB. Works against MongoDB Atlas, self-managed MongoDB on Amazon EC2, and other self-managed MongoDB (on-premises, Kubernetes pods, other clouds).
 
-**Current version:** 2.9.0 (see CHANGELOG.md)
+**Current version:** 2.9.1 (see CHANGELOG.md)
 
 Part of [amazon-documentdb-tools](https://github.com/awslabs/amazon-documentdb-tools). This is the measured counterpart to [`migration/sizing-tool`](../sizing-tool): `sizing-tool` is the quick self-service CSV and leaves the workload columns as placeholders for you to fill in by hand, while this tool measures them from a real metric window. Both use the same [`compression-review`](../../performance/compression-review) sampling.
 
@@ -38,8 +38,10 @@ This tool calls other tools in this repository where they exist, rather than cop
 |---|---|---|
 | [`index-tool`](../../index-tool) | Yes, with `--compat` (`--dump-indexes`, then `--show-issues`; writes `index_compat.json` and `index_metadata/`) | Nothing |
 | [`compat-tool`](../../compat-tool) | Yes, with `--compat`. `--source ec2` and `--source onp` run `compat.py --uri` on each member. `--source atlas` reads the operator counters from `serverStatus` on the primary (or the mongos) and passes them to `compat.py --file` | A source-code or log-file scan (`--directory`, `--file`) if you need one. On a sharded Atlas cluster the counters come from a mongos, so operators that run only on the shards may not appear |
-| [`compression-review`](../../performance/compression-review) | Used when the tool can find it; otherwise this tool's own Zstandard sample runs (see the `Compression_Ratio` column) | `compression-review` if you need its larger sample |
-| [`index-review`](../../performance/index-review) | No. The unused and redundant index analysis in `index_analysis.json` is this tool's own, read from the URI connection | `index-review` on each instance, twice with `--prior-index-review-file`, for per-collection operation counts over a period and per-instance index usage |
+| [`compression-review`](../../performance/compression-review) | Yes. Runs `compression-review.py` (`zstd-3-dict`, 1,000-document sample) once against `--uri` for the cost estimator CSV. If it fails, the run exits 2, names the step in the summary, and uses this tool's own 100-document Zstandard sample (see the `Compression_Ratio` column) | `compression-review` with other compressors or sample sizes |
+| [`index-review`](../../performance/index-review) | No. The unused and redundant index analysis in `index_analysis.json` is this tool's own, read from the URI connection | `index-review` on each instance for per-instance index usage. Its per-collection insert, update and delete rates need an Amazon DocumentDB source: on MongoDB, `collStats` has no operation counts, so they read 0 unless you pass `--ops-file` (see the index-review README) |
+
+The tool passes `--uri` to compat-tool, index-tool and compression-review on their command lines, so other users on the run host can see it in the process list. Use a read-only monitoring user (`clusterMonitor` + `readAnyDatabase`), run on a host only you use, and rotate that user's password after the run.
 
 ## Sources
 
@@ -136,7 +138,7 @@ Requires MongoDB 5.0+. For older versions, run the checks separately against sou
 3. **Atlas database user** with `atlasAdmin` role (recommended) or `clusterMonitor` + `readAnyDatabase`
 4. **MongoDB connection URI** for the target cluster
 5. **Python 3.9+**
-6. **`git`** on PATH, required only if using `--compat` (the tool auto-clones amazon-documentdb-tools). Install with `yum install git`, `apt install git`, or `brew install git`.
+6. **`git`** on PATH, required only when the script runs outside a clone of amazon-documentdb-tools: the tool then clones the repo to run compat-tool, index-tool and compression-review. The install steps below run it inside the clone, so no second clone is made. Install with `yum install git`, `apt install git`, or `brew install git`.
 7. **Network access** -- the public IP of the machine running the tool must be on the Atlas Network Access list for the project
 
 #### Why `atlasAdmin` (or `clusterMonitor` + `readAnyDatabase`)?
@@ -316,7 +318,7 @@ edit them by hand, this tool measures them. Column names carry no units, so:
 | `Index_Working_Set` | percent | share of the collection's indexes with non-zero `$indexStats` accesses |
 | `Data_Working_Set` | percent | WiredTiger cache access patterns |
 | `Inserts_Per_Day` / `Updates_Per_Day` / `Deletes_Per_Day` / `Reads_Per_Day` | operations per day | cursor stats, extrapolated from server uptime |
-| `Compression_Ratio` | ratio, always >= 1 | projected zstd ratio, preferring `compression-review` then this tool's own zstd sample |
+| `Compression_Ratio` | ratio, always >= 1 | projected zstd ratio from `compression-review`; per collection, it falls back to this tool's own 100-document zstd sample, then to 3.5. The run prints the count per source, and `runtime.log` names each collection that did not use `compression-review` |
 
 `Compression_Ratio` is a projected **zstd** ratio, matching what DocumentDB 8.0
 does. It is not WiredTiger's on-disk ratio; the two are not comparable and the
