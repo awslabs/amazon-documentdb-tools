@@ -893,15 +893,10 @@ class BackgroundCount(threading.Thread):
             self.error = e
 
 
-# Index fields that describe how the server stores an index, not what the index is. They are ignored:
-#   ns  the namespace, it differs whenever the database or collection names are not the same
-#   v   the index version, it differs between engines for the same index definition (for example the _id index
-#       is v 2 on MongoDB 7.0 and v 4 on Amazon DocumentDB 8.0)
 IGNORED_INDEX_FIELDS = ('ns', 'v')
 
 
 def index_differences(src_indexes, tgt_indexes):
-    """DeepDiff of two index_information() results, without the fields in IGNORED_INDEX_FIELDS."""
     exclude = [rf"root\[.+?\]\['{field}'\]" for field in IGNORED_INDEX_FIELDS]
     return DeepDiff(src_indexes, tgt_indexes, verbose_level=2, exclude_regex_paths=exclude)
 

@@ -174,7 +174,6 @@ class TestIdHelpers(unittest.TestCase):
 
 class TestIndexComparison(unittest.TestCase):
 
-    # index_information() of the same collection on MongoDB 7.0 and on Amazon DocumentDB 8.0.1
     MONGODB = {'_id_': {'v': 2, 'key': [('_id', 1)]}, 'a_1': {'v': 2, 'key': [('a', 1)], 'unique': True}}
     DOCUMENTDB = {'_id_': {'v': 4, 'key': [('_id', 1)], 'ns': 'db.coll'},
                   'a_1': {'v': 4, 'key': [('a', 1)], 'unique': True, 'ns': 'db.coll'}}
