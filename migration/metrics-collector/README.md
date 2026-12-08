@@ -1,6 +1,6 @@
 # MongoDB Metrics Collector -- User Guide
 
-Collects capacity metrics from a MongoDB deployment and produces a sizing package for migrating to Amazon DocumentDB. Works against MongoDB Atlas or self-managed MongoDB on Amazon EC2.
+Collects capacity metrics from a MongoDB deployment and produces a sizing package for migrating to Amazon DocumentDB. Works against MongoDB Atlas, self-managed MongoDB on Amazon EC2, and other self-managed MongoDB (on-premises, Kubernetes pods, other clouds).
 
 **Current version:** 2.9.0 (see CHANGELOG.md)
 
@@ -10,8 +10,36 @@ This guide is organized by source. Read [Sources](#sources) first, then go to th
 
 - [Atlas](#atlas) -- MongoDB Atlas clusters
 - [Self-managed MongoDB](#self-managed-mongodb) -- MongoDB on Amazon EC2
+- [Self-managed MongoDB without a cloud API](#self-managed-mongodb-without-a-cloud-api---source-onp) -- on-premises, Kubernetes pods, other clouds
 
 Each of those sections is self-contained: prerequisites, installation, how to run, flags, and output.
+
+## Quick start by source
+
+Recommended parameters for a sizing run. Run at peak hours, and send back the handoff zip the tool writes.
+
+| Source | Command | Notes |
+|---|---|---|
+| MongoDB Atlas | `python3 metrics_collector.py --all --compat --cluster <atlas-cluster-name> --uri "<srv-uri>"` | Set `ATLAS_PUBLIC_KEY`, `ATLAS_PRIVATE_KEY`, `ATLAS_PROJECT_ID`. `--all` = 5-minute points over 14 days. Check **Period observed** in the summary. |
+| MongoDB on Amazon EC2 | `python3 metrics_collector.py --source ec2 --compat --samples 3 --uri "<mongos-or-replica-set-uri>" --cluster <label> --aws-region <region>` | Needs AWS credentials (CloudWatch + EC2 read) and `boto3`. CloudWatch gives 14 days; `--samples` widens only the `serverStatus` window. |
+| Other self-managed MongoDB | `python3 metrics_collector.py --source onp --compat --samples 5 --uri "<mongos-or-member-uri>" --cluster <label>` | Add `--member-host-map` if member names do not resolve from the run host. No multi-day history: also export the metrics in [Metrics to export from your monitoring tool](#metrics-to-export-from-your-monitoring-tool). |
+
+For every source:
+
+- `--compat` needs MongoDB 5.0 or later.
+- On a sharded cluster, point `--uri` at a mongos. Create the same user on each shard, or those shards get no per-node figures.
+- Keep `--percentile` at its default (95) unless you have a reason to change it.
+
+## Relation to other amazon-documentdb-tools
+
+This tool calls other tools in this repository where they exist, rather than copying them:
+
+| Tool | Called by this tool? | What to run separately |
+|---|---|---|
+| [`index-tool`](../../index-tool) | Yes, with `--compat` (`--dump-indexes`, then `--show-issues`; writes `index_compat.json` and `index_metadata/`) | Nothing |
+| [`compat-tool`](../../compat-tool) | Yes, with `--compat`. `--source ec2` and `--source onp` run `compat.py --uri` on each member. `--source atlas` reads the operator counters from `serverStatus` on the primary (or the mongos) and passes them to `compat.py --file` | A source-code or log-file scan (`--directory`, `--file`) if you need one. On a sharded Atlas cluster the counters come from a mongos, so operators that run only on the shards may not appear |
+| [`compression-review`](../../performance/compression-review) | Used when the tool can find it; otherwise this tool's own Zstandard sample runs (see the `Compression_Ratio` column) | `compression-review` if you need its larger sample |
+| [`index-review`](../../performance/index-review) | No. The unused and redundant index analysis in `index_analysis.json` is this tool's own, read from the URI connection | `index-review` on each instance, twice with `--prior-index-review-file`, for per-collection operation counts over a period and per-instance index usage |
 
 ## Sources
 
@@ -196,7 +224,7 @@ python3 metrics_collector.py --all \
   --compat
 ```
 
-Collects 14 days of Atlas API metrics at 5-minute granularity, per-collection sizing analysis, index review, operator and index compatibility checks, and the Cost Estimator CSV.
+Collects 14 days of Atlas API metrics at 5-minute granularity, per-collection sizing analysis, unused and redundant index analysis (this tool's own logic; see [Relation to other amazon-documentdb-tools](#relation-to-other-amazon-documentdb-tools)), operator and index compatibility checks, and the Cost Estimator CSV.
 
 ### Debug / quick check
 
