@@ -30,6 +30,10 @@ All notable changes to metrics_collector.py are documented here.
   every source).
 - A compression-review timeout reports the time limit only; the command line,
   which carries the `--uri` password, is not in the message.
+- README: the `--uri` passed to compat-tool, index-tool and compression-review
+  is visible in the process list; the README now says so and recommends a
+  read-only user. The index-review row no longer says the second run gives
+  per-collection operation counts on MongoDB (they read 0 there).
 - `requirements.txt` adds `lz4==4.4.5`: compression-review imports it at
   startup, so without it compression-review could not run from a collector
   install (before 2.9.1 this failure was also silent).
