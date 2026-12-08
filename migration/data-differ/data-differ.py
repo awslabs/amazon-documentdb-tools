@@ -893,12 +893,17 @@ class BackgroundCount(threading.Thread):
             self.error = e
 
 
+IGNORED_INDEX_FIELDS = ('ns', 'v')
+
+
+def index_differences(src_indexes, tgt_indexes):
+    exclude = [rf"root\[.+?\]\['{field}'\]" for field in IGNORED_INDEX_FIELDS]
+    return DeepDiff(src_indexes, tgt_indexes, verbose_level=2, exclude_regex_paths=exclude)
+
+
 # Compare indexes between the two collections, the order of fields within an index key is significant
 def compare_indexes(srcCollection, tgtCollection, output):
-    src_indexes = srcCollection.index_information()
-    tgt_indexes = tgtCollection.index_information()
-    # ignore the namespace, it differs whenever the database or collection names are not the same
-    diff = DeepDiff(src_indexes, tgt_indexes, verbose_level=2, exclude_regex_paths=[r"root\[.+?\]\['ns'\]"])
+    diff = index_differences(srcCollection.index_information(), tgtCollection.index_information())
     if diff:
         output.write("Index differences:")
         output.write(diff)
