@@ -172,6 +172,29 @@ class TestIdHelpers(unittest.TestCase):
         self.assertIn('host2:27018', text)
 
 
+class TestIndexComparison(unittest.TestCase):
+
+    # index_information() of the same collection on MongoDB 7.0 and on Amazon DocumentDB 8.0.1
+    MONGODB = {'_id_': {'v': 2, 'key': [('_id', 1)]}, 'a_1': {'v': 2, 'key': [('a', 1)], 'unique': True}}
+    DOCUMENTDB = {'_id_': {'v': 4, 'key': [('_id', 1)], 'ns': 'db.coll'},
+                  'a_1': {'v': 4, 'key': [('a', 1)], 'unique': True, 'ns': 'db.coll'}}
+
+    def test_index_version_and_namespace_ignored(self):
+        self.assertFalse(dd.index_differences(self.MONGODB, self.DOCUMENTDB))
+
+    def test_key_difference_reported(self):
+        tgt = {**self.DOCUMENTDB, 'a_1': {'v': 4, 'key': [('a', -1)], 'unique': True}}
+        self.assertIn('values_changed', dd.index_differences(self.MONGODB, tgt))
+
+    def test_option_difference_reported(self):
+        tgt = {**self.DOCUMENTDB, 'a_1': {'v': 4, 'key': [('a', 1)]}}
+        self.assertIn('dictionary_item_removed', dd.index_differences(self.MONGODB, tgt))
+
+    def test_missing_index_reported(self):
+        tgt = {'_id_': self.DOCUMENTDB['_id_']}
+        self.assertIn('dictionary_item_removed', dd.index_differences(self.MONGODB, tgt))
+
+
 class TestDocumentComparison(unittest.TestCase):
 
     def diff(self, doc1, doc2):
