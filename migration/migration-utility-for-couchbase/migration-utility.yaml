@@ -265,6 +265,7 @@ Resources:
         MasterUserPassword: !Ref DocumentdbPassword
         VpcSecurityGroupIds:
           - !GetAtt MigrationEc2SecurityGroup.GroupId
+        StorageEncrypted: true
   MigrationDocumentDBPrimaryInstance:
     DependsOn: MigrationDocumentDBCluster
     Type: AWS::DocDB::DBInstance
