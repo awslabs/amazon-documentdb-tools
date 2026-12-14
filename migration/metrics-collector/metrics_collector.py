@@ -29,18 +29,18 @@ Usage:
     export ATLAS_PRIVATE_KEY="your-private-key"
     export ATLAS_PROJECT_ID="your-project-id"
 
-    # Standard sizing run: 14 days at 5-min granularity (recommended)
+    # Standard sizing run: 14 days at 1-hour and 48h at 1-min granularity (recommended)
     python metrics_collector.py --all \\
         --uri "mongodb+srv://user:pass@cluster.abcde.mongodb.net" \\
         --cluster cluster-name
 
     # Debug / short window (last 48h at 1-min granularity)
-    python metrics_collector.py \\
+    python metrics_collector.py --granularity PT1M --period P2D \\
         --uri "mongodb+srv://user:pass@cluster.abcde.mongodb.net" \\
         --cluster cluster-name
 
-    # Custom window (max 14 days at PT5M, 48h at PT1M, 12 months at PT1H)
-    python metrics_collector.py --granularity PT5M --period P14D \\
+    # Custom window (max 8h at PT10S, 48h at PT1M and PT5M, 63 days at PT1H)
+    python metrics_collector.py --granularity PT1H --period P14D \\
         --uri "..." --cluster ...
 
 Note: --uri and --cluster are REQUIRED. The tool preflights connectivity
@@ -55,7 +55,7 @@ from urllib.parse import quote
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.9.1"
+__version__ = "2.10.0"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -195,31 +195,26 @@ SECONDARY_ONLY_METRIC_BATCHES = {
 }
 
 # Granularity -> (retention_label, default_period_if_not_specified)
-# Retentions verified 2026-07-02 against MongoDB Cloud Manager docs:
-# https://www.mongodb.com/docs/cloud-manager/reference/monitoring-metrics-per-plan/
-# Atlas uses the same underlying retention model per its Monitoring Data
-# Storage Granularity reference.
-#
-# PT10S is only available on M40+ clusters ("Premium Monitoring Granularity").
-# PT1M default period is kept small (P2D) for debugging speed; the retention
-# supports up to P14D if requested explicitly via --period.
 GRANULARITY_RETENTION = {
-    "PT10S": ("~24 hours retention (M40+ only)", "P1D"),
-    "PT1M":  ("~14 days retention, default P2D",  "P2D"),
-    "PT5M":  ("~14 days retention",               "P14D"),
-    "PT1H":  ("~12 months retention",             "P365D"),
-    "P1D":   ("effectively forever",              "P730D"),
+    "PT10S": ("8 hours retention (M40+ only)", "PT8H"),
+    "PT1M":  ("48 hours retention",            "P2D"),
+    "PT5M":  ("48 hours retention",            "P2D"),
+    "PT1H":  ("63 days retention",             "P14D"),
+    "P1D":   ("kept forever",                  "P730D"),
 }
 
-# Max retention in days per granularity — used to warn on --period overrides.
-# Beyond these limits, Atlas silently downsamples to hourly rollups presented
-# as fake fine-grained buckets, biasing P95s low.
 GRANULARITY_MAX_DAYS = {
-    "PT10S": 1,
-    "PT1M":  14,
-    "PT5M":  14,
-    "PT1H":  365,
-    "P1D":   730,
+    "PT10S": 8 / 24,
+    "PT1M":  2,
+    "PT5M":  2,
+    "PT1H":  63,
+}
+
+PEAK_TWIN_METRICS = {
+    "PROCESS_CPU_USER", "PROCESS_CPU_KERNEL", "SYSTEM_CPU_IOWAIT", "SYSTEM_CPU_STEAL",
+    "SYSTEM_MEMORY_USED", "SWAP_USAGE_USED",
+    "DISK_PARTITION_IOPS_READ", "DISK_PARTITION_IOPS_WRITE",
+    "DISK_PARTITION_LATENCY_READ", "DISK_PARTITION_LATENCY_WRITE",
 }
 
 # Single source of truth for the fallback compression ratio. This is used ONLY
@@ -1967,7 +1962,7 @@ def collect_metrics(client, granularity, period, output_dir, cached_cs=None):
                 params = [
                     ("granularity", granularity),
                     ("period", period),
-                ] + [("m", m) for m in metrics]
+                ] + [("m", m) for m in metrics] + [("m", "MAX_" + m) for m in metrics if m in PEAK_TWIN_METRICS]
                 data = client.get(f"/processes/{host_port}/measurements", params)
                 if not data:
                     print(f"    WARNING: batch '{batch_name}' returned 404 -- falling back to individual metrics ({len(metrics)} calls)")
@@ -2120,11 +2115,17 @@ def extract_stats(measurements, pct=95):
 
 def find_metric(batches, metric_name, pct=95):
     """Find a specific metric across all batches."""
+    wanted = (metric_name, "MAX_" + metric_name) if metric_name in PEAK_TWIN_METRICS else (metric_name,)
+    found = {}
     for batch_measurements in batches.values():
         for m in batch_measurements:
-            if m.get("name") == metric_name:
-                return extract_stats(m, pct)
-    return None
+            name = m.get("name")
+            if name in wanted and name not in found:
+                found[name] = extract_stats(m, pct)
+    stats, peak = found.get(metric_name), found.get("MAX_" + metric_name)
+    if stats and peak:
+        stats.update({f"p{pct}": peak[f"p{pct}"], "max": peak["max"]})
+    return stats
 
 
 def fmt(val, unit="", decimals=1):
@@ -2811,10 +2812,6 @@ def generate_sizing_csv(uri, collstats, all_metrics, pct, output_dir):
         print(f"WARNING: Cannot connect to MongoDB: {e} -- skipping CSV")
         return None
 
-    # Compression: run awslabs compression-review as a subprocess with its own
-    # flags (same pattern as compat-tool and index-tool). Before 2.9.1 it was
-    # imported only if a lookup found it, and the README install never did, so
-    # every run used the 100-document fallback without saying so in any file.
     comp_data = {}
     with _Step("compression-review (zstd-3-dict, 1000-doc sample)"):
         comp_data = _run_compression_review(uri)
@@ -3026,7 +3023,7 @@ def _check_auth_error(exc, phase_name, output_path=None):
         print("  - Manual password change during the run")
         print("  - Short-lived credential TTL expired (< 45 min is risky)")
         print("")
-        print("Recommendation: use a static `atlasAdmin` user for the run window,")
+        print("Recommendation: use a static `clusterMonitor` + `readAnyDatabase` user for the run window,")
         print("or ensure the credential TTL is longer than 45 minutes.")
     else:
         print(f"PERMISSION REVOKED during {phase_name}")
@@ -3037,8 +3034,8 @@ def _check_auth_error(exc, phase_name, output_path=None):
         print("  - Role was revoked from the DB user during the run")
         print("  - User was reassigned to a lower-privilege role set")
         print("")
-        print("Recommendation: restore `atlasAdmin` (or `clusterMonitor` +")
-        print("`readAnyDatabase`) to the DB user, then re-run.")
+        print("Recommendation: restore `clusterMonitor` + `readAnyDatabase`")
+        print("to the DB user, then re-run.")
 
     if output_path:
         print("")
@@ -3238,9 +3235,7 @@ def _preflight_check(args):
                 _fail(
                     "DB user lacks required role for metrics_collector.py.\n"
                     "  The tool needs `serverStatus` and per-DB `collStats` privileges.\n"
-                    "  Grant the DB user one of:\n"
-                    "    - `atlasAdmin` (recommended, includes all needed privileges)\n"
-                    "    - `clusterMonitor` + `readAnyDatabase` (minimum privileged set)\n"
+                    "  Grant the DB user `clusterMonitor` + `readAnyDatabase`.\n"
                     "  Grant in Atlas UI -> Project -> Security -> Database Access -> edit user.\n"
                     f"\n  Actual error: {ss_err}"
                 )
@@ -5037,10 +5032,6 @@ def _write_index_specs(cdir):
 
 
 def _run_compression_review(uri, timeout=3600):
-    """Run performance/compression-review/compression-review.py against `uri`
-    and return {"db.coll": projectedCompRatio}. Raises on any failure so the
-    caller's _Step records it (exit code 2, listed in the summary); the CSV then
-    uses the fallback ratio and says so per collection."""
     import glob, tempfile
     comp_script = _resolve_documentdb_tool(
         ("performance", "compression-review", "compression-review.py"))
@@ -5050,14 +5041,10 @@ def _run_compression_review(uri, timeout=3600):
            "--compressor", "zstd-3-dict", "--dictionary-sample-size", "100",
            "--dictionary-size", "4096"]
     print("Running compression-review (zstd-3-dict, 1000-doc sample)...")
-    # compression-review writes its CSV to the current working directory, which
-    # may not be writable (SSM Send-Command, cron): run it in a temp directory.
     with tempfile.TemporaryDirectory(prefix="metrics_collector_comp_") as tmp:
         try:
             r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
-            # TimeoutExpired's message carries the full command line, --uri
-            # password included: raise without it.
             raise RuntimeError(f"compression-review did not finish in {timeout} s") from None
         if r.returncode != 0:
             tail = re.sub(r'://([^:/@]+):([^@]+)@', r'://\1:***@', (r.stderr or r.stdout).strip())[-600:]
@@ -5082,10 +5069,15 @@ def _run_compression_review(uri, timeout=3600):
     return comp_data
 
 
+def _apply_atlas_window_defaults(args):
+    if args.granularity is None and args.period is None:
+        args.all = True
+    if args.granularity is None:
+        args.granularity = "PT1H"
+    return args
+
+
 def _finish_with_step_summary():
-    """Print the partial-success summary and exit 2 if any _Step failed, else
-    print Done. Shared by every source (before 2.9.1 the ec2/onp path returned
-    from main() first, so a failed step still exited 0)."""
     if _Step.any_failed():
         failed = _Step.failures()
         print(f"\n{'='*60}")
@@ -5114,13 +5106,6 @@ def _resolve_documentdb_tool(subpath, auto_clone=True):
     so the caller's _Step records a real error instead of a silent skip.
     """
     script_dir = Path(__file__).resolve().parent
-    # The README install runs this script from inside its own clone
-    # (<repo>/migration/metrics-collector/), so the enclosing repo comes first.
-    # Before 2.9.1 it was not searched: compression-review was never found and
-    # compat-tool / index-tool triggered a second clone inside this directory.
-    # Trust the enclosing directory only when it is this tool's own checkout:
-    # a git work tree with this script at migration/metrics-collector/. A file
-    # planted two levels up (for example under /tmp) must not receive the URI.
     enclosing = script_dir.parent.parent
     is_own_checkout = ((enclosing / ".git").exists()
                        and script_dir == enclosing / "migration" / "metrics-collector")
@@ -5280,7 +5265,7 @@ def _append_index_compat_to_summary(cluster_dir, target_version=None, max_rows=5
             f"> count. The usual cause is that the connecting user lacks cluster-wide",
             f"> `listDatabases`, in which case the server silently returns only the",
             f"> databases it is authorized on. Re-run with a user holding",
-            f"> `clusterMonitor` + `readAnyDatabase` (or `atlasAdmin` on Atlas).",
+            f"> `clusterMonitor` + `readAnyDatabase`.",
             "",
         ]
     elif cov.get("complete") is None:
@@ -5500,8 +5485,6 @@ def _ec2_run_compat_scan(uri, output_dir, cluster_name, hostnames, primary_host=
     preflight) instead of re-running hello.
     """
     with _Timer("run_compat_scan"):
-        # Shared resolver: searches the enclosing repo, script_dir.parent, script_dir
-        # and CWD, and clones into script_dir when absent. Raises with remediation on failure.
         compat_script = _resolve_documentdb_tool(("compat-tool", "compat.py"))
 
         from urllib.parse import urlparse as _urlparse
@@ -5919,12 +5902,15 @@ def main():
                              "'ec2': self-managed MongoDB on EC2 (database + CloudWatch). "
                              "'onp': any other self-managed MongoDB (on-premises, Kubernetes pods, "
                              "other clouds): database-side metrics only, no cloud API.")
-    parser.add_argument("--granularity", default="PT1M", choices=["PT10S", "PT1M", "PT5M", "PT1H", "P1D"])
-    parser.add_argument("--period", default=None, help="ISO 8601 duration (e.g., P2D, P14D). Auto-set if omitted.")
+    parser.add_argument("--granularity", default=None, choices=["PT10S", "PT1M", "PT5M", "PT1H", "P1D"],
+                        help="Atlas only. Custom window granularity; the default run is PT1H over P14D plus PT1M over P2D.")
+    parser.add_argument("--period", default=None,
+                        help="Atlas only. ISO 8601 duration (e.g., P2D, P14D). Auto-set from --granularity if omitted.")
     parser.add_argument("--output", default=None, help="Output directory")
     parser.add_argument("--percentile", type=int, default=95, help="Percentile for sizing (default: 95)")
     parser.add_argument("--all", action="store_true",
-                        help="Standard sizing run: 14 days at 5-min granularity")
+                        help="Atlas only. The default run (PT1H over P14D plus PT1M over P2D); kept as an alias. "
+                             "Overrides --granularity and --period.")
     parser.add_argument("--uri", required=True, type=str,
                         help="MongoDB connection URI for direct collStats + compression analysis. REQUIRED.")
     parser.add_argument("--compat", action="store_true",
@@ -5966,8 +5952,6 @@ def main():
         _finish_with_step_summary()
         return
 
-    # From here on, args.source == "atlas" — original v2.0.3 flow preserved unchanged.
-
     # Validate --period before spending any API calls. period_to_start() raises on
     # an unparseable value rather than silently substituting 30 days, so catch it
     # here and exit with a usage error instead of a traceback mid-collection.
@@ -5980,17 +5964,16 @@ def main():
     # Preflight all prerequisites before starting the long Atlas API collection
     client = _preflight_check(args)
 
-    # Warn if --period exceeds retention for the chosen --granularity.
-    # Prevents the "silent rollup" bug where Atlas returns hourly buckets
-    # presented as fine-grained data past retention window.
+    _apply_atlas_window_defaults(args)
+
     if args.period and not args.all:
         max_days = GRANULARITY_MAX_DAYS.get(args.granularity)
         asked_days = _period_days(args.period)
         if max_days and asked_days and asked_days > max_days:
             print(f"\nWARNING: --period {args.period} (~{asked_days:.0f} days) exceeds retention "
-                  f"for --granularity {args.granularity} (~{max_days} days).")
-            print(f"         Atlas silently downsamples past retention to coarser rollups presented\n"
-                  f"         as {args.granularity} buckets, biasing percentiles low.")
+                  f"for --granularity {args.granularity} ({max_days:.2g} days).")
+            print(f"         Atlas returns only the retained part of the window, so the report\n"
+                  f"         covers less time than --period asks for.")
             print(f"         Consider --period {GRANULARITY_RETENTION[args.granularity][1]} for accurate data.\n")
 
     global _MONGO_URI, _URI_CLUSTER_NAME
@@ -6012,7 +5995,8 @@ def main():
 
     if args.all:
         runs = [
-            ("PT5M",  "P14D",  "14d"),
+            ("PT1M",  "P2D",   "2d"),
+            ("PT1H",  "P14D",  "14d"),
         ]
         last_metrics, last_cs = None, None
         cached_cs = None
@@ -6069,10 +6053,6 @@ def main():
                 print(f"   python3 compat.py --file /path/to/mongodb-profiler.log")
             else:
                 # Step 2: Find compat-tool
-                # Locate (and clone if needed) amazon-documentdb-tools via the
-                # shared resolver. It searches the enclosing repo, script_dir.parent,
-                # script_dir and CWD, and clones into script_dir -- not script_dir.parent, which
-                # is /home for a script in a home directory and is not writable.
                 compat_script = _resolve_documentdb_tool(("compat-tool", "compat.py"))
 
                 # Step 4: Run compat-tool via serverStatus counter sampling.
