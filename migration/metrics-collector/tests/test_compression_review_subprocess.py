@@ -1,4 +1,3 @@
-"""2.9.1: the enclosing repo is searched first, and compression-review runs as a subprocess."""
 import sys
 from pathlib import Path
 
@@ -11,7 +10,6 @@ REPO = Path(mc.__file__).resolve().parent.parent.parent
 
 
 def test_resolver_finds_tools_in_the_enclosing_repo():
-    # This test file sits inside the repo, as in the README install.
     p = mc._resolve_documentdb_tool(("performance", "compression-review", "compression-review.py"),
                                     auto_clone=False)
     assert p == REPO / "performance" / "compression-review" / "compression-review.py"
@@ -93,7 +91,6 @@ def test_run_compression_review_timeout_hides_the_uri(tmp_path, monkeypatch):
 
 
 def test_resolver_ignores_a_parent_that_is_not_a_git_checkout(tmp_path, monkeypatch):
-    # <tmp>/migration/metrics-collector/metrics_collector.py with a planted tool two levels up
     fake_dir = tmp_path / "migration" / "metrics-collector"
     fake_dir.mkdir(parents=True)
     planted = tmp_path / "compat-tool" / "compat.py"

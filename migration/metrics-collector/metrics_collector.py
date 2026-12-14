@@ -55,7 +55,7 @@ from urllib.parse import quote
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.9.1"
+__version__ = "2.10.0"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -2811,10 +2811,6 @@ def generate_sizing_csv(uri, collstats, all_metrics, pct, output_dir):
         print(f"WARNING: Cannot connect to MongoDB: {e} -- skipping CSV")
         return None
 
-    # Compression: run awslabs compression-review as a subprocess with its own
-    # flags (same pattern as compat-tool and index-tool). Before 2.9.1 it was
-    # imported only if a lookup found it, and the README install never did, so
-    # every run used the 100-document fallback without saying so in any file.
     comp_data = {}
     with _Step("compression-review (zstd-3-dict, 1000-doc sample)"):
         comp_data = _run_compression_review(uri)
@@ -5037,10 +5033,6 @@ def _write_index_specs(cdir):
 
 
 def _run_compression_review(uri, timeout=3600):
-    """Run performance/compression-review/compression-review.py against `uri`
-    and return {"db.coll": projectedCompRatio}. Raises on any failure so the
-    caller's _Step records it (exit code 2, listed in the summary); the CSV then
-    uses the fallback ratio and says so per collection."""
     import glob, tempfile
     comp_script = _resolve_documentdb_tool(
         ("performance", "compression-review", "compression-review.py"))
@@ -5050,14 +5042,10 @@ def _run_compression_review(uri, timeout=3600):
            "--compressor", "zstd-3-dict", "--dictionary-sample-size", "100",
            "--dictionary-size", "4096"]
     print("Running compression-review (zstd-3-dict, 1000-doc sample)...")
-    # compression-review writes its CSV to the current working directory, which
-    # may not be writable (SSM Send-Command, cron): run it in a temp directory.
     with tempfile.TemporaryDirectory(prefix="metrics_collector_comp_") as tmp:
         try:
             r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
-            # TimeoutExpired's message carries the full command line, --uri
-            # password included: raise without it.
             raise RuntimeError(f"compression-review did not finish in {timeout} s") from None
         if r.returncode != 0:
             tail = re.sub(r'://([^:/@]+):([^@]+)@', r'://\1:***@', (r.stderr or r.stdout).strip())[-600:]
@@ -5082,10 +5070,15 @@ def _run_compression_review(uri, timeout=3600):
     return comp_data
 
 
+def _apply_atlas_window_defaults(args):
+    if args.granularity is None and args.period is None:
+        args.all = True
+    if args.granularity is None:
+        args.granularity = "PT5M"
+    return args
+
+
 def _finish_with_step_summary():
-    """Print the partial-success summary and exit 2 if any _Step failed, else
-    print Done. Shared by every source (before 2.9.1 the ec2/onp path returned
-    from main() first, so a failed step still exited 0)."""
     if _Step.any_failed():
         failed = _Step.failures()
         print(f"\n{'='*60}")
@@ -5114,13 +5107,6 @@ def _resolve_documentdb_tool(subpath, auto_clone=True):
     so the caller's _Step records a real error instead of a silent skip.
     """
     script_dir = Path(__file__).resolve().parent
-    # The README install runs this script from inside its own clone
-    # (<repo>/migration/metrics-collector/), so the enclosing repo comes first.
-    # Before 2.9.1 it was not searched: compression-review was never found and
-    # compat-tool / index-tool triggered a second clone inside this directory.
-    # Trust the enclosing directory only when it is this tool's own checkout:
-    # a git work tree with this script at migration/metrics-collector/. A file
-    # planted two levels up (for example under /tmp) must not receive the URI.
     enclosing = script_dir.parent.parent
     is_own_checkout = ((enclosing / ".git").exists()
                        and script_dir == enclosing / "migration" / "metrics-collector")
@@ -5500,8 +5486,6 @@ def _ec2_run_compat_scan(uri, output_dir, cluster_name, hostnames, primary_host=
     preflight) instead of re-running hello.
     """
     with _Timer("run_compat_scan"):
-        # Shared resolver: searches the enclosing repo, script_dir.parent, script_dir
-        # and CWD, and clones into script_dir when absent. Raises with remediation on failure.
         compat_script = _resolve_documentdb_tool(("compat-tool", "compat.py"))
 
         from urllib.parse import urlparse as _urlparse
@@ -5919,12 +5903,15 @@ def main():
                              "'ec2': self-managed MongoDB on EC2 (database + CloudWatch). "
                              "'onp': any other self-managed MongoDB (on-premises, Kubernetes pods, "
                              "other clouds): database-side metrics only, no cloud API.")
-    parser.add_argument("--granularity", default="PT1M", choices=["PT10S", "PT1M", "PT5M", "PT1H", "P1D"])
-    parser.add_argument("--period", default=None, help="ISO 8601 duration (e.g., P2D, P14D). Auto-set if omitted.")
+    parser.add_argument("--granularity", default=None, choices=["PT10S", "PT1M", "PT5M", "PT1H", "P1D"],
+                        help="Atlas only. Custom window granularity; default PT5M over P14D (the sizing run).")
+    parser.add_argument("--period", default=None,
+                        help="Atlas only. ISO 8601 duration (e.g., P2D, P14D). Auto-set from --granularity if omitted.")
     parser.add_argument("--output", default=None, help="Output directory")
     parser.add_argument("--percentile", type=int, default=95, help="Percentile for sizing (default: 95)")
     parser.add_argument("--all", action="store_true",
-                        help="Standard sizing run: 14 days at 5-min granularity")
+                        help="Atlas only. The default run (PT5M over P14D); kept as an alias. "
+                             "Overrides --granularity and --period.")
     parser.add_argument("--uri", required=True, type=str,
                         help="MongoDB connection URI for direct collStats + compression analysis. REQUIRED.")
     parser.add_argument("--compat", action="store_true",
@@ -5979,6 +5966,8 @@ def main():
 
     # Preflight all prerequisites before starting the long Atlas API collection
     client = _preflight_check(args)
+
+    _apply_atlas_window_defaults(args)
 
     # Warn if --period exceeds retention for the chosen --granularity.
     # Prevents the "silent rollup" bug where Atlas returns hourly buckets
@@ -6070,8 +6059,6 @@ def main():
             else:
                 # Step 2: Find compat-tool
                 # Locate (and clone if needed) amazon-documentdb-tools via the
-                # shared resolver. It searches the enclosing repo, script_dir.parent,
-                # script_dir and CWD, and clones into script_dir -- not script_dir.parent, which
                 # is /home for a script in a home directory and is not writable.
                 compat_script = _resolve_documentdb_tool(("compat-tool", "compat.py"))
 

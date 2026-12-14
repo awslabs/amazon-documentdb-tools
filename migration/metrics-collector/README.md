@@ -2,7 +2,7 @@
 
 Collects capacity metrics from a MongoDB deployment and produces a sizing package for migrating to Amazon DocumentDB. Works against MongoDB Atlas, self-managed MongoDB on Amazon EC2, and other self-managed MongoDB (on-premises, Kubernetes pods, other clouds).
 
-**Current version:** 2.9.1 (see CHANGELOG.md)
+**Current version:** 2.10.0 (see CHANGELOG.md)
 
 Part of [amazon-documentdb-tools](https://github.com/awslabs/amazon-documentdb-tools). This is the measured counterpart to [`migration/sizing-tool`](../sizing-tool): `sizing-tool` is the quick self-service CSV and leaves the workload columns as placeholders for you to fill in by hand, while this tool measures them from a real metric window. Both use the same [`compression-review`](../../performance/compression-review) sampling.
 
@@ -20,7 +20,7 @@ Recommended parameters for a sizing run. Run at peak hours, and send back the ha
 
 | Source | Command | Notes |
 |---|---|---|
-| MongoDB Atlas | `python3 metrics_collector.py --all --compat --cluster <atlas-cluster-name> --uri "<srv-uri>"` | Set `ATLAS_PUBLIC_KEY`, `ATLAS_PRIVATE_KEY`, `ATLAS_PROJECT_ID`. `--all` = 5-minute points over 14 days. Check **Period observed** in the summary. |
+| MongoDB Atlas | `python3 metrics_collector.py --all --compat --cluster <atlas-cluster-name> --uri "<srv-uri>"` | Set `ATLAS_PUBLIC_KEY`, `ATLAS_PRIVATE_KEY`, `ATLAS_PROJECT_ID`. The default run (and `--all`) is 5-minute points over 14 days. Check **Period observed** in the summary. |
 | MongoDB on Amazon EC2 | `python3 metrics_collector.py --source ec2 --compat --samples 3 --uri "<mongos-or-replica-set-uri>" --cluster <label> --aws-region <region>` | Needs AWS credentials (CloudWatch + EC2 read) and `boto3`. CloudWatch gives 14 days; `--samples` widens only the `serverStatus` window. |
 | Other self-managed MongoDB | `python3 metrics_collector.py --source onp --compat --samples 5 --uri "<mongos-or-member-uri>" --cluster <label>` | Add `--member-host-map` if member names do not resolve from the run host. No multi-day history: also export the metrics in [Metrics to export from your monitoring tool](#metrics-to-export-from-your-monitoring-tool). |
 
@@ -245,11 +245,11 @@ Runs at 1-minute granularity over 48 hours (the defaults). Takes roughly 5 minut
 | `--uri URI` | **Yes** | MongoDB connection string |
 | `--cluster NAME` | **Yes** | Atlas cluster name |
 | `--source atlas` | No | Default. See [Sources](#sources). |
-| `--all` | No | Standard sizing run. **Implicitly sets `--granularity PT5M --period P14D`; explicit values for those two flags are ignored when `--all` is present.** |
+| `--all` | No | Atlas only. Alias for the default run (5-minute points over 14 days), kept so existing commands work. **Explicit `--granularity` and `--period` are ignored when `--all` is present.** |
 | `--compat` | No | Run DocumentDB operator and index compatibility checks against compat-tool's default (latest) version (requires MongoDB 5.0+) |
 | `--index-compat-from DIR` | No | Re-classify a stored index dump with no cluster connection |
-| `--granularity` | No | `PT10S` (M40+ clusters only, see [retention](#data-retention-per-granularity)), `PT1M` (default), `PT5M`, `PT1H`, `P1D` |
-| `--period` | No | ISO 8601 duration, `P2D` default. Accepts `P<n>Y`, `P<n>W`, `P<n>D`, `PT<n>H`, `PT<n>M`. Rejected at startup if unparseable. Warns if it exceeds retention. |
+| `--granularity` | No | Atlas only. `PT10S` (M40+ clusters only, see [retention](#data-retention-per-granularity)), `PT1M`, `PT5M` (default), `PT1H`, `P1D` |
+| `--period` | No | Atlas only. ISO 8601 duration; `P14D` by default, or the recommended period for `--granularity` from the table below. Accepts `P<n>Y`, `P<n>W`, `P<n>D`, `PT<n>H`, `PT<n>M`. Rejected at startup if unparseable. Warns if it exceeds retention. |
 | `--percentile` | No | Sizing percentile: 90, 95 (default), or 99 |
 | `--output` | No | Output directory (auto-generated if omitted) |
 

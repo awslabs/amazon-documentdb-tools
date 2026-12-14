@@ -2,6 +2,24 @@
 
 All notable changes to metrics_collector.py are documented here.
 
+## [2.10.0] — 2026-12-14
+
+### Changed — Atlas default window is the sizing window (#253)
+
+- `--source atlas` without `--all`, `--granularity` or `--period` now collects
+  5-minute points over 14 days, the same run as `--all`. Before, the default
+  was 1-minute points over 2 days, so a run without `--all` sized from 2 days.
+- `--all` stays as an alias, and it still overrides `--granularity` and
+  `--period`. With only `--granularity`, the period comes from the retention
+  table as before; with only `--period`, the granularity is `PT5M`.
+- The help text and README say that `--all`, `--granularity` and `--period`
+  apply to `--source atlas` only.
+
+### Removed
+
+- The code comments and docstrings that 2.9.1 added. The reasoning stays in
+  this changelog and in the 2.9.1 pull request.
+
 ## [2.9.1] — 2026-12-08
 
 ### Fixed — compression-review and the tool lookup
