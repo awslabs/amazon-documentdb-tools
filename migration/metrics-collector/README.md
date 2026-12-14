@@ -231,12 +231,12 @@ Collects 14 days of Atlas API metrics at 5-minute granularity, per-collection si
 ### Debug / quick check
 
 ```bash
-python3 metrics_collector.py \
+python3 metrics_collector.py --granularity PT1M --period P2D \
   --cluster my-cluster-name \
   --uri "mongodb+srv://user:pass@cluster.xxxxx.mongodb.net/"
 ```
 
-Runs at 1-minute granularity over 48 hours (the defaults). Takes roughly 5 minutes.
+Runs at 1-minute granularity over 48 hours. Takes roughly 5 minutes.
 
 ### Options
 

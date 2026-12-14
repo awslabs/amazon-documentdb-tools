@@ -13,12 +13,13 @@ All notable changes to metrics_collector.py are documented here.
   `--period`. With only `--granularity`, the period comes from the retention
   table as before; with only `--period`, the granularity is `PT5M`.
 - The help text and README say that `--all`, `--granularity` and `--period`
-  apply to `--source atlas` only.
+  apply to `--source atlas` only. The README quick check and the usage text
+  pass `--granularity PT1M --period P2D` for the 48-hour window.
 
 ### Removed
 
-- The code comments and docstrings that 2.9.1 added. The reasoning stays in
-  this changelog and in the 2.9.1 pull request.
+- The code comments and docstrings that 2.9.1 added or changed. The reasoning
+  stays in this changelog and in the 2.9.1 pull request.
 
 ## [2.9.1] — 2026-12-08
 

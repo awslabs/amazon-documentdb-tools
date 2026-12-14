@@ -35,7 +35,7 @@ Usage:
         --cluster cluster-name
 
     # Debug / short window (last 48h at 1-min granularity)
-    python metrics_collector.py \\
+    python metrics_collector.py --granularity PT1M --period P2D \\
         --uri "mongodb+srv://user:pass@cluster.abcde.mongodb.net" \\
         --cluster cluster-name
 
@@ -6058,8 +6058,6 @@ def main():
                 print(f"   python3 compat.py --file /path/to/mongodb-profiler.log")
             else:
                 # Step 2: Find compat-tool
-                # Locate (and clone if needed) amazon-documentdb-tools via the
-                # is /home for a script in a home directory and is not writable.
                 compat_script = _resolve_documentdb_tool(("compat-tool", "compat.py"))
 
                 # Step 4: Run compat-tool via serverStatus counter sampling.
