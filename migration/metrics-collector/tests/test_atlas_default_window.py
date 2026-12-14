@@ -47,8 +47,9 @@ def test_retention_matches_atlas():
     assert mc.GRANULARITY_MAX_DAYS["PT5M"] == 2
     assert mc.GRANULARITY_MAX_DAYS["PT1H"] == 63
     assert mc.GRANULARITY_MAX_DAYS["PT10S"] * 24 == 8
-    for gran, (_label, period) in mc.GRANULARITY_RETENTION.items():
-        assert mc._period_days(period) <= mc.GRANULARITY_MAX_DAYS[gran]
+    assert "P1D" not in mc.GRANULARITY_MAX_DAYS
+    for gran, max_days in mc.GRANULARITY_MAX_DAYS.items():
+        assert mc._period_days(mc.GRANULARITY_RETENTION[gran][1]) <= max_days
 
 
 def test_find_metric_takes_peaks_from_max_twin():
@@ -65,4 +66,17 @@ def test_find_metric_without_twin_unchanged():
 
 def test_peak_twins_exclude_free_memory():
     assert "SYSTEM_MEMORY_FREE" not in mc.PEAK_TWIN_METRICS
-    assert mc.PEAK_TWIN_METRICS <= {m for batch in mc.PROCESS_METRIC_BATCHES.values() for m in batch}
+    process = {m for m in mc.PEAK_TWIN_METRICS if not m.startswith("DISK_")}
+    assert process <= {m for batch in mc.PROCESS_METRIC_BATCHES.values() for m in batch}
+
+
+def test_find_metric_ignores_twin_outside_the_set():
+    batches = {"disk": [_series("DISK_PARTITION_SPACE_FREE", [5, 6, 7]), _series("MAX_DISK_PARTITION_SPACE_FREE", [9, 9, 9])]}
+    s = mc.find_metric(batches, "DISK_PARTITION_SPACE_FREE", 95)
+    assert s["max"] == 7
+
+
+def test_find_metric_takes_disk_iops_peaks():
+    batches = {"disk_partition": [_series("DISK_PARTITION_IOPS_WRITE", [1, 1, 1]), _series("MAX_DISK_PARTITION_IOPS_WRITE", [3, 4, 8])]}
+    s = mc.find_metric(batches, "DISK_PARTITION_IOPS_WRITE", 95)
+    assert s["avg"] == 1 and s["max"] == 8

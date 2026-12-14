@@ -208,12 +208,13 @@ GRANULARITY_MAX_DAYS = {
     "PT1M":  2,
     "PT5M":  2,
     "PT1H":  63,
-    "P1D":   730,
 }
 
 PEAK_TWIN_METRICS = {
     "PROCESS_CPU_USER", "PROCESS_CPU_KERNEL", "SYSTEM_CPU_IOWAIT", "SYSTEM_CPU_STEAL",
     "SYSTEM_MEMORY_USED", "SWAP_USAGE_USED",
+    "DISK_PARTITION_IOPS_READ", "DISK_PARTITION_IOPS_WRITE",
+    "DISK_PARTITION_LATENCY_READ", "DISK_PARTITION_LATENCY_WRITE",
 }
 
 # Single source of truth for the fallback compression ratio. This is used ONLY
@@ -2114,11 +2115,12 @@ def extract_stats(measurements, pct=95):
 
 def find_metric(batches, metric_name, pct=95):
     """Find a specific metric across all batches."""
+    wanted = (metric_name, "MAX_" + metric_name) if metric_name in PEAK_TWIN_METRICS else (metric_name,)
     found = {}
     for batch_measurements in batches.values():
         for m in batch_measurements:
             name = m.get("name")
-            if name in (metric_name, "MAX_" + metric_name) and name not in found:
+            if name in wanted and name not in found:
                 found[name] = extract_stats(m, pct)
     stats, peak = found.get(metric_name), found.get("MAX_" + metric_name)
     if stats and peak:

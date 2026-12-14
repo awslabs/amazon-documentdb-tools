@@ -15,19 +15,23 @@ All notable changes to metrics_collector.py are documented here.
   `--period` is this default run. The per-process raw files hold the 14-day
   window; the 2-day window is in its report.
 - For CPU, system memory used and swap used, the run also requests the Atlas
-  `MAX_` measurement. P95 and max come from it, so hourly values do not hide
-  peaks; the average stays the plain average.
+  `MAX_` measurement; the disk endpoint already returns `MAX_` for disk IOPS
+  and latency. For these metrics P95 and max come from `MAX_`, so hourly
+  values do not hide peaks; the average stays the plain average.
 - `--all` still overrides `--granularity` and `--period`. With only
   `--granularity`, the period comes from the retention table; with only
   `--period`, the granularity is `PT1H`.
 - The retention tables in the code and README use the Atlas values (10 s 8
-  hours, 1 minute and 5 minutes 48 hours, 1 hour 63 days). The `--period`
-  warning says that Atlas returns only the retained part of the window.
-- The README, the help text and the runtime messages recommend
+  hours, 1 minute and 5 minutes 48 hours, 1 hour 63 days, 1 day forever, so
+  `P1D` has no `--period` cap). The `--period` warning says that Atlas returns
+  only the retained part of the window.
+- The README and the runtime messages recommend
   `clusterMonitor` + `readAnyDatabase` for the Atlas database user instead of
   `atlasAdmin`. README Step 3 creates a dedicated temporary user restricted to
-  the target cluster, and an "After the run" step removes the API key, the
-  Network Access entry and that user.
+  the target cluster. An "After the run" step deletes the API key and that
+  user, removes the run host IP from Network Access if it was added only for
+  the run, and sets back the roles of a user that got `atlasAdmin` for an
+  earlier run.
 - The help text and README say that `--all`, `--granularity` and `--period`
   apply to `--source atlas` only.
 

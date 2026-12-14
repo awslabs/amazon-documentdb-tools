@@ -234,7 +234,8 @@ Collects 14 days of Atlas API metrics at 1-hour granularity and the last 2 days 
 
 1. Delete the API key that you created in Step 1, on the same API Keys page.
 2. Remove the run host IP from **Network Access** if you added it only for this run.
-3. Delete the database user from Step 3. If you added the roles to an existing user instead, remove the two roles and rotate its password.
+3. Delete the database user from Step 3. If you used an existing user instead, set its roles back to the list it had before the run. Change its password only after you tell its owners and update every client that uses it.
+4. If you gave a user `atlasAdmin` for an earlier run of this tool, set its roles back to what it had before, or delete it if you created it only for that run.
 
 ### Debug / quick check
 
@@ -275,7 +276,7 @@ Atlas retains monitoring data for different windows depending on granularity ([M
 
 Setting `--period` beyond retention prints a warning and proceeds. Atlas returns only the retained part of the window, so the report covers less time than `--period` asks for.
 
-At `PT1H`, an hourly value hides the peaks inside the hour. For CPU, system memory used and swap used, the tool also requests the Atlas `MAX_` measurement and takes the P95 and max from it; the average stays the hourly average.
+An hourly value hides the peaks inside the hour. For CPU, system memory used, swap used, and disk IOPS and latency, the tool takes the P95 and max from the Atlas `MAX_` measurement, at every granularity. The average stays the plain average. Opcounters, connections, cache and disk queue depth have no `MAX_` measurement; the 2-day report has their 1-minute values.
 
 ### Output
 
@@ -286,6 +287,8 @@ metrics-collector-<timestamp>/
 ├── <cluster>/                              # full output tree (37 files typical)
 │   ├── <cluster>-14d-sizing-summary.md
 │   ├── <cluster>-14d-sizing-report.json
+│   ├── <cluster>-2d-sizing-summary.md
+│   ├── <cluster>-2d-sizing-report.json
 │   ├── collstats.json
 │   ├── index_analysis.json
 │   ├── index_compat.json
@@ -303,6 +306,7 @@ metrics-collector-<timestamp>/
 |------|-------------|
 | `<cluster>-14d-sizing-summary.md` | Human-readable sizing report with recommendations |
 | `<cluster>-14d-sizing-report.json` | Machine-readable report, all metrics as structured JSON |
+| `<cluster>-2d-sizing-summary.md`, `<cluster>-2d-sizing-report.json` | The same reports for the 1-minute window over the last 2 days (Atlas default run) |
 | `collstats.json` | Per-collection metrics, working set, cursor stats, compression sampling; `cache_used_gb` + `cache_used_gb_source` (windowed WiredTiger cache from the Atlas metrics) |
 | `index_analysis.json` | Unused and redundant index report |
 | `index_compat.json` | Index types unsupported by DocumentDB, plus a coverage verdict |
