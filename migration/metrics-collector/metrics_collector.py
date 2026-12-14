@@ -29,7 +29,7 @@ Usage:
     export ATLAS_PRIVATE_KEY="your-private-key"
     export ATLAS_PROJECT_ID="your-project-id"
 
-    # Standard sizing run: 14 days at 5-min granularity (recommended)
+    # Standard sizing run: 14 days at 1-hour and 48h at 1-min granularity (recommended)
     python metrics_collector.py --all \\
         --uri "mongodb+srv://user:pass@cluster.abcde.mongodb.net" \\
         --cluster cluster-name
@@ -39,8 +39,8 @@ Usage:
         --uri "mongodb+srv://user:pass@cluster.abcde.mongodb.net" \\
         --cluster cluster-name
 
-    # Custom window (max 14 days at PT5M, 48h at PT1M, 12 months at PT1H)
-    python metrics_collector.py --granularity PT5M --period P14D \\
+    # Custom window (max 8h at PT10S, 48h at PT1M and PT5M, 63 days at PT1H)
+    python metrics_collector.py --granularity PT1H --period P14D \\
         --uri "..." --cluster ...
 
 Note: --uri and --cluster are REQUIRED. The tool preflights connectivity
@@ -195,31 +195,25 @@ SECONDARY_ONLY_METRIC_BATCHES = {
 }
 
 # Granularity -> (retention_label, default_period_if_not_specified)
-# Retentions verified 2026-07-02 against MongoDB Cloud Manager docs:
-# https://www.mongodb.com/docs/cloud-manager/reference/monitoring-metrics-per-plan/
-# Atlas uses the same underlying retention model per its Monitoring Data
-# Storage Granularity reference.
-#
-# PT10S is only available on M40+ clusters ("Premium Monitoring Granularity").
-# PT1M default period is kept small (P2D) for debugging speed; the retention
-# supports up to P14D if requested explicitly via --period.
 GRANULARITY_RETENTION = {
-    "PT10S": ("~24 hours retention (M40+ only)", "P1D"),
-    "PT1M":  ("~14 days retention, default P2D",  "P2D"),
-    "PT5M":  ("~14 days retention",               "P14D"),
-    "PT1H":  ("~12 months retention",             "P365D"),
-    "P1D":   ("effectively forever",              "P730D"),
+    "PT10S": ("8 hours retention (M40+ only)", "PT8H"),
+    "PT1M":  ("48 hours retention",            "P2D"),
+    "PT5M":  ("48 hours retention",            "P2D"),
+    "PT1H":  ("63 days retention",             "P14D"),
+    "P1D":   ("kept forever",                  "P730D"),
 }
 
-# Max retention in days per granularity — used to warn on --period overrides.
-# Beyond these limits, Atlas silently downsamples to hourly rollups presented
-# as fake fine-grained buckets, biasing P95s low.
 GRANULARITY_MAX_DAYS = {
-    "PT10S": 1,
-    "PT1M":  14,
-    "PT5M":  14,
-    "PT1H":  365,
+    "PT10S": 8 / 24,
+    "PT1M":  2,
+    "PT5M":  2,
+    "PT1H":  63,
     "P1D":   730,
+}
+
+PEAK_TWIN_METRICS = {
+    "PROCESS_CPU_USER", "PROCESS_CPU_KERNEL", "SYSTEM_CPU_IOWAIT", "SYSTEM_CPU_STEAL",
+    "SYSTEM_MEMORY_USED", "SWAP_USAGE_USED",
 }
 
 # Single source of truth for the fallback compression ratio. This is used ONLY
@@ -1967,7 +1961,7 @@ def collect_metrics(client, granularity, period, output_dir, cached_cs=None):
                 params = [
                     ("granularity", granularity),
                     ("period", period),
-                ] + [("m", m) for m in metrics]
+                ] + [("m", m) for m in metrics] + [("m", "MAX_" + m) for m in metrics if m in PEAK_TWIN_METRICS]
                 data = client.get(f"/processes/{host_port}/measurements", params)
                 if not data:
                     print(f"    WARNING: batch '{batch_name}' returned 404 -- falling back to individual metrics ({len(metrics)} calls)")
@@ -2120,11 +2114,16 @@ def extract_stats(measurements, pct=95):
 
 def find_metric(batches, metric_name, pct=95):
     """Find a specific metric across all batches."""
+    found = {}
     for batch_measurements in batches.values():
         for m in batch_measurements:
-            if m.get("name") == metric_name:
-                return extract_stats(m, pct)
-    return None
+            name = m.get("name")
+            if name in (metric_name, "MAX_" + metric_name) and name not in found:
+                found[name] = extract_stats(m, pct)
+    stats, peak = found.get(metric_name), found.get("MAX_" + metric_name)
+    if stats and peak:
+        stats.update({f"p{pct}": peak[f"p{pct}"], "max": peak["max"]})
+    return stats
 
 
 def fmt(val, unit="", decimals=1):
@@ -3022,7 +3021,7 @@ def _check_auth_error(exc, phase_name, output_path=None):
         print("  - Manual password change during the run")
         print("  - Short-lived credential TTL expired (< 45 min is risky)")
         print("")
-        print("Recommendation: use a static `atlasAdmin` user for the run window,")
+        print("Recommendation: use a static `clusterMonitor` + `readAnyDatabase` user for the run window,")
         print("or ensure the credential TTL is longer than 45 minutes.")
     else:
         print(f"PERMISSION REVOKED during {phase_name}")
@@ -3033,8 +3032,8 @@ def _check_auth_error(exc, phase_name, output_path=None):
         print("  - Role was revoked from the DB user during the run")
         print("  - User was reassigned to a lower-privilege role set")
         print("")
-        print("Recommendation: restore `atlasAdmin` (or `clusterMonitor` +")
-        print("`readAnyDatabase`) to the DB user, then re-run.")
+        print("Recommendation: restore `clusterMonitor` + `readAnyDatabase`")
+        print("to the DB user, then re-run.")
 
     if output_path:
         print("")
@@ -3234,9 +3233,7 @@ def _preflight_check(args):
                 _fail(
                     "DB user lacks required role for metrics_collector.py.\n"
                     "  The tool needs `serverStatus` and per-DB `collStats` privileges.\n"
-                    "  Grant the DB user one of:\n"
-                    "    - `atlasAdmin` (recommended, includes all needed privileges)\n"
-                    "    - `clusterMonitor` + `readAnyDatabase` (minimum privileged set)\n"
+                    "  Grant the DB user `clusterMonitor` + `readAnyDatabase`.\n"
                     "  Grant in Atlas UI -> Project -> Security -> Database Access -> edit user.\n"
                     f"\n  Actual error: {ss_err}"
                 )
@@ -5074,7 +5071,7 @@ def _apply_atlas_window_defaults(args):
     if args.granularity is None and args.period is None:
         args.all = True
     if args.granularity is None:
-        args.granularity = "PT5M"
+        args.granularity = "PT1H"
     return args
 
 
@@ -5266,7 +5263,7 @@ def _append_index_compat_to_summary(cluster_dir, target_version=None, max_rows=5
             f"> count. The usual cause is that the connecting user lacks cluster-wide",
             f"> `listDatabases`, in which case the server silently returns only the",
             f"> databases it is authorized on. Re-run with a user holding",
-            f"> `clusterMonitor` + `readAnyDatabase` (or `atlasAdmin` on Atlas).",
+            f"> `clusterMonitor` + `readAnyDatabase`.",
             "",
         ]
     elif cov.get("complete") is None:
@@ -5904,13 +5901,13 @@ def main():
                              "'onp': any other self-managed MongoDB (on-premises, Kubernetes pods, "
                              "other clouds): database-side metrics only, no cloud API.")
     parser.add_argument("--granularity", default=None, choices=["PT10S", "PT1M", "PT5M", "PT1H", "P1D"],
-                        help="Atlas only. Custom window granularity; default PT5M over P14D (the sizing run).")
+                        help="Atlas only. Custom window granularity; the default run is PT1H over P14D plus PT1M over P2D.")
     parser.add_argument("--period", default=None,
                         help="Atlas only. ISO 8601 duration (e.g., P2D, P14D). Auto-set from --granularity if omitted.")
     parser.add_argument("--output", default=None, help="Output directory")
     parser.add_argument("--percentile", type=int, default=95, help="Percentile for sizing (default: 95)")
     parser.add_argument("--all", action="store_true",
-                        help="Atlas only. The default run (PT5M over P14D); kept as an alias. "
+                        help="Atlas only. The default run (PT1H over P14D plus PT1M over P2D); kept as an alias. "
                              "Overrides --granularity and --period.")
     parser.add_argument("--uri", required=True, type=str,
                         help="MongoDB connection URI for direct collStats + compression analysis. REQUIRED.")
@@ -5953,8 +5950,6 @@ def main():
         _finish_with_step_summary()
         return
 
-    # From here on, args.source == "atlas" — original v2.0.3 flow preserved unchanged.
-
     # Validate --period before spending any API calls. period_to_start() raises on
     # an unparseable value rather than silently substituting 30 days, so catch it
     # here and exit with a usage error instead of a traceback mid-collection.
@@ -5969,17 +5964,14 @@ def main():
 
     _apply_atlas_window_defaults(args)
 
-    # Warn if --period exceeds retention for the chosen --granularity.
-    # Prevents the "silent rollup" bug where Atlas returns hourly buckets
-    # presented as fine-grained data past retention window.
     if args.period and not args.all:
         max_days = GRANULARITY_MAX_DAYS.get(args.granularity)
         asked_days = _period_days(args.period)
         if max_days and asked_days and asked_days > max_days:
             print(f"\nWARNING: --period {args.period} (~{asked_days:.0f} days) exceeds retention "
-                  f"for --granularity {args.granularity} (~{max_days} days).")
-            print(f"         Atlas silently downsamples past retention to coarser rollups presented\n"
-                  f"         as {args.granularity} buckets, biasing percentiles low.")
+                  f"for --granularity {args.granularity} ({max_days:.2g} days).")
+            print(f"         Atlas returns only the retained part of the window, so the report\n"
+                  f"         covers less time than --period asks for.")
             print(f"         Consider --period {GRANULARITY_RETENTION[args.granularity][1]} for accurate data.\n")
 
     global _MONGO_URI, _URI_CLUSTER_NAME
@@ -6001,7 +5993,8 @@ def main():
 
     if args.all:
         runs = [
-            ("PT5M",  "P14D",  "14d"),
+            ("PT1H",  "P14D",  "14d"),
+            ("PT1M",  "P2D",   "2d"),
         ]
         last_metrics, last_cs = None, None
         cached_cs = None

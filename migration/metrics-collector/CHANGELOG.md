@@ -4,22 +4,35 @@ All notable changes to metrics_collector.py are documented here.
 
 ## [2.10.0] — 2026-12-14
 
-### Changed — Atlas default window is the sizing window (#253)
+### Changed — Atlas windows that Atlas can fill (#253)
 
-- `--source atlas` without `--all`, `--granularity` or `--period` now collects
-  5-minute points over 14 days, the same run as `--all`. Before, the default
-  was 1-minute points over 2 days, so a run without `--all` sized from 2 days.
-- `--all` stays as an alias, and it still overrides `--granularity` and
-  `--period`. With only `--granularity`, the period comes from the retention
-  table as before; with only `--period`, the granularity is `PT5M`.
+- Atlas keeps 1-minute and 5-minute metrics for 48 hours and 1-hour metrics
+  for 63 days. The old `--all` window (5-minute points over 14 days) therefore
+  returned about the last 2 days.
+- The default run (and `--all`) now collects two windows: 1-hour points over
+  14 days (report `<cluster>-14d-...`) and 1-minute points over 2 days
+  (report `<cluster>-2d-...`). A run without `--all`, `--granularity` or
+  `--period` is this default run.
+- For CPU, system memory used and swap used, the run also requests the Atlas
+  `MAX_` measurement. P95 and max come from it, so hourly values do not hide
+  peaks; the average stays the plain average.
+- `--all` still overrides `--granularity` and `--period`. With only
+  `--granularity`, the period comes from the retention table; with only
+  `--period`, the granularity is `PT1H`.
+- The retention tables in the code and README use the Atlas values (10 s 8
+  hours, 1 minute and 5 minutes 48 hours, 1 hour 63 days). The `--period`
+  warning says that Atlas returns only the retained part of the window.
+- The README, the help text and the runtime messages recommend
+  `clusterMonitor` + `readAnyDatabase` for the Atlas database user instead of
+  `atlasAdmin`. The README has an "After the run" cleanup step.
 - The help text and README say that `--all`, `--granularity` and `--period`
-  apply to `--source atlas` only. The README quick check and the usage text
-  pass `--granularity PT1M --period P2D` for the 48-hour window.
+  apply to `--source atlas` only.
 
 ### Removed
 
-- The code comments and docstrings that 2.9.1 added or changed. The reasoning
-  stays in this changelog and in the 2.9.1 pull request.
+- The code comments and docstrings that 2.9.1 added or changed, and the
+  comments above the retention tables. The reasoning stays in this changelog
+  and in the 2.9.1 pull request.
 
 ## [2.9.1] — 2026-12-08
 

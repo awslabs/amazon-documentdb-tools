@@ -20,7 +20,7 @@ Recommended parameters for a sizing run. Run at peak hours, and send back the ha
 
 | Source | Command | Notes |
 |---|---|---|
-| MongoDB Atlas | `python3 metrics_collector.py --all --compat --cluster <atlas-cluster-name> --uri "<srv-uri>"` | Set `ATLAS_PUBLIC_KEY`, `ATLAS_PRIVATE_KEY`, `ATLAS_PROJECT_ID`. The default run (and `--all`) is 5-minute points over 14 days. Check **Period observed** in the summary. |
+| MongoDB Atlas | `python3 metrics_collector.py --all --compat --cluster <atlas-cluster-name> --uri "<srv-uri>"` | Set `ATLAS_PUBLIC_KEY`, `ATLAS_PRIVATE_KEY`, `ATLAS_PROJECT_ID`. The default run (and `--all`) is 1-hour points over 14 days plus 1-minute points over 2 days. Check **Period observed** in the summary. |
 | MongoDB on Amazon EC2 | `python3 metrics_collector.py --source ec2 --compat --samples 3 --uri "<mongos-or-replica-set-uri>" --cluster <label> --aws-region <region>` | Needs AWS credentials (CloudWatch + EC2 read) and `boto3`. CloudWatch gives 14 days; `--samples` widens only the `serverStatus` window. |
 | Other self-managed MongoDB | `python3 metrics_collector.py --source onp --compat --samples 5 --uri "<mongos-or-member-uri>" --cluster <label>` | Add `--member-host-map` if member names do not resolve from the run host. No multi-day history: also export the metrics in [Metrics to export from your monitoring tool](#metrics-to-export-from-your-monitoring-tool). |
 
@@ -135,15 +135,15 @@ Requires MongoDB 5.0+. For older versions, run the checks separately against sou
 
 1. **Atlas API key** with `Project Read Only` role (minimum). Add `Project Stream Processing Manager` to inventory Atlas Stream Processing processors (optional; see What Gets Collected)
 2. **Atlas Project ID** (24-character hex string, from the Atlas UI URL)
-3. **Atlas database user** with `atlasAdmin` role (recommended) or `clusterMonitor` + `readAnyDatabase`
+3. **Atlas database user** with `clusterMonitor` + `readAnyDatabase`
 4. **MongoDB connection URI** for the target cluster
 5. **Python 3.9+**
 6. **`git`** on PATH, required only when the script runs outside a clone of amazon-documentdb-tools: the tool then clones the repo to run compat-tool, index-tool and compression-review. The install steps below run it inside the clone, so no second clone is made. Install with `yum install git`, `apt install git`, or `brew install git`.
 7. **Network access** -- the public IP of the machine running the tool must be on the Atlas Network Access list for the project
 
-#### Why `atlasAdmin` (or `clusterMonitor` + `readAnyDatabase`)?
+#### Why `clusterMonitor` + `readAnyDatabase`?
 
-The tool runs `serverStatus`, `collStats`, and `$indexStats`. `readWriteAnyDatabase` alone is not sufficient, and the preflight fails fast with a clear error. Grant one of the recommended roles in Atlas UI -> Project -> Security -> Database Access.
+The tool runs `serverStatus`, `collStats`, and `$indexStats`, and it only reads. `readWriteAnyDatabase` alone is not sufficient, and the preflight fails fast with a clear error. Do not use `atlasAdmin`: it also grants write and admin access to every database.
 
 ### Installation
 
@@ -172,10 +172,8 @@ Also available in **Project Settings** (gear icon, left sidebar).
 #### Step 3: Grant database user permissions
 
 1. In Atlas: **Security** -> **Database Access** -> find your user -> **Edit**
-2. Under **Built-in Role**, select `atlasAdmin`
+2. Give the user `clusterMonitor` and `readAnyDatabase` on the `admin` database
 3. Save
-
-Alternatively assign `clusterMonitor` + `readAnyDatabase` for minimum privilege.
 
 #### Step 4: Get the MongoDB connection URI
 
@@ -226,7 +224,13 @@ python3 metrics_collector.py --all \
   --compat
 ```
 
-Collects 14 days of Atlas API metrics at 5-minute granularity, per-collection sizing analysis, unused and redundant index analysis (this tool's own logic; see [Relation to other amazon-documentdb-tools](#relation-to-other-amazon-documentdb-tools)), operator and index compatibility checks, and the Cost Estimator CSV.
+Collects 14 days of Atlas API metrics at 1-hour granularity and the last 2 days at 1-minute granularity, per-collection sizing analysis, unused and redundant index analysis (this tool's own logic; see [Relation to other amazon-documentdb-tools](#relation-to-other-amazon-documentdb-tools)), operator and index compatibility checks, and the Cost Estimator CSV.
+
+### After the run
+
+1. Delete the API key that you created in Step 1, on the same API Keys page.
+2. Remove the run host IP from **Network Access** if you added it only for this run.
+3. Delete the database user if you created it only for this run. Else, rotate its password.
 
 ### Debug / quick check
 
@@ -245,27 +249,29 @@ Runs at 1-minute granularity over 48 hours. Takes roughly 5 minutes.
 | `--uri URI` | **Yes** | MongoDB connection string |
 | `--cluster NAME` | **Yes** | Atlas cluster name |
 | `--source atlas` | No | Default. See [Sources](#sources). |
-| `--all` | No | Atlas only. Alias for the default run (5-minute points over 14 days), kept so existing commands work. **Explicit `--granularity` and `--period` are ignored when `--all` is present.** |
+| `--all` | No | Atlas only. Alias for the default run (1-hour points over 14 days plus 1-minute points over 2 days), kept so existing commands work. **Explicit `--granularity` and `--period` are ignored when `--all` is present.** |
 | `--compat` | No | Run DocumentDB operator and index compatibility checks against compat-tool's default (latest) version (requires MongoDB 5.0+) |
 | `--index-compat-from DIR` | No | Re-classify a stored index dump with no cluster connection |
-| `--granularity` | No | Atlas only. `PT10S` (M40+ clusters only, see [retention](#data-retention-per-granularity)), `PT1M`, `PT5M` (default), `PT1H`, `P1D` |
-| `--period` | No | Atlas only. ISO 8601 duration; `P14D` by default, or the recommended period for `--granularity` from the table below. Accepts `P<n>Y`, `P<n>W`, `P<n>D`, `PT<n>H`, `PT<n>M`. Rejected at startup if unparseable. Warns if it exceeds retention. |
+| `--granularity` | No | Atlas only. `PT10S` (M40+ clusters only, see [retention](#data-retention-per-granularity)), `PT1M`, `PT5M`, `PT1H`, `P1D`. Without it the run collects `PT1H` over `P14D` and `PT1M` over `P2D` |
+| `--period` | No | Atlas only. ISO 8601 duration; the recommended period for `--granularity` from the table below. Accepts `P<n>Y`, `P<n>W`, `P<n>D`, `PT<n>H`, `PT<n>M`. Rejected at startup if unparseable. Warns if it exceeds retention. |
 | `--percentile` | No | Sizing percentile: 90, 95 (default), or 99 |
 | `--output` | No | Output directory (auto-generated if omitted) |
 
 ### Data Retention Per Granularity
 
-Atlas retains monitoring data for different windows depending on granularity:
+Atlas retains monitoring data for different windows depending on granularity ([Metrics Data Retention](https://www.mongodb.com/docs/atlas/monitor-cluster-metrics/)):
 
 | Granularity | Retention | Recommended `--period` |
 |-------------|-----------|------------------------|
-| `PT10S` | ~24 hours (M40+ clusters only) | `P1D` |
-| `PT1M` | ~14 days | `P2D` (kept small for debugging speed) |
-| `PT5M` | ~14 days | `P14D` |
-| `PT1H` | ~12 months | `P365D` |
-| `P1D` | effectively indefinite | `P730D` |
+| `PT10S` | 8 hours (M40+ clusters only) | `PT8H` |
+| `PT1M` | 48 hours | `P2D` |
+| `PT5M` | 48 hours | `P2D` |
+| `PT1H` | 63 days | `P14D` |
+| `P1D` | forever | `P730D` |
 
-Setting `--period` beyond retention prints a warning and proceeds. Past the window, Atlas downsamples to hourly rollups and returns them in buckets labeled at the requested granularity, which biases P95 estimates low.
+Setting `--period` beyond retention prints a warning and proceeds. Atlas returns only the retained part of the window, so the report covers less time than `--period` asks for.
+
+At `PT1H`, an hourly value hides the peaks inside the hour. For CPU, system memory used and swap used, the tool also requests the Atlas `MAX_` measurement and takes the P95 and max from it; the average stays the hourly average.
 
 ### Output
 
@@ -561,15 +567,15 @@ Share the P95 and the maximum of each metric per member, or the raw series as CS
 
 **"Cluster is currently PAUSED"** -- Resume in the Atlas UI (cluster page -> Resume) or via the API: `PATCH /clusters/{name}` with `{"paused": false}`. Resume takes 3 to 4 minutes.
 
-**"DB user lacks required role"** -- Grant `atlasAdmin`, or `clusterMonitor` + `readAnyDatabase`, to the database user: Atlas UI -> Security -> Database Access -> edit user.
+**"DB user lacks required role"** -- Grant `clusterMonitor` + `readAnyDatabase` to the database user: Atlas UI -> Security -> Database Access -> edit user.
 
 **"Unrecognized --period value"** -- The period must be one of `P<n>Y`, `P<n>W`, `P<n>D`, `PT<n>H`, `PT<n>M`, for example `P14D` or `PT12H`. This is rejected at startup rather than silently substituted.
 
-**"AUTHENTICATION FAILED during \<phase\>"** -- Credentials rotated mid-run. Preflight validated them at the start, but a fresh MongoDB client later in the run failed. Common causes: Vault or AWS Secrets Manager auto-rotated the database user password, a manual password change during the run, or a short-lived credential TTL expiring. A TTL under 45 minutes is risky for a 30-minute run. Use a static `atlasAdmin` user for the collection window, or extend the TTL. Partial output is preserved at the specified path; re-run with fresh credentials to complete.
+**"AUTHENTICATION FAILED during \<phase\>"** -- Credentials rotated mid-run. Preflight validated them at the start, but a fresh MongoDB client later in the run failed. Common causes: Vault or AWS Secrets Manager auto-rotated the database user password, a manual password change during the run, or a short-lived credential TTL expiring. A TTL under 45 minutes is risky for a 30-minute run. Use a static database user for the collection window, or extend the TTL. Partial output is preserved at the specified path; re-run with fresh credentials to complete.
 
 **"--cluster is SHARDED but --uri connects to a single replica set member"** -- Use the SRV connection string from Atlas UI -> cluster -> Connect. Do not set `directConnection=true`.
 
-**"--period ... exceeds retention"** -- A warning, not an error. The run proceeds, but data past retention is Atlas's coarser rollup. For an accurate P95, use the recommended `--period` for the granularity.
+**"--period ... exceeds retention"** -- A warning, not an error. The run proceeds, but Atlas returns only the retained part of the window. Use the recommended `--period` for the granularity.
 
 **Compression sampling shows `~3.5:1 (estimated conservative default)`** -- Real Zstandard sampling could not run on that collection. Verify `zstandard` is installed: `pip install zstandard`. Other causes are an empty collection or a sampling exception; check `runtime.log`.
 
