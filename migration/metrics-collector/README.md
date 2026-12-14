@@ -276,7 +276,7 @@ Atlas retains monitoring data for different windows depending on granularity ([M
 
 Setting `--period` beyond retention prints a warning and proceeds. Atlas returns only the retained part of the window, so the report covers less time than `--period` asks for.
 
-An hourly value hides the peaks inside the hour. For CPU, system memory used, swap used, and disk IOPS and latency, the tool takes the P95 and max from the Atlas `MAX_` measurement, at every granularity. The average stays the plain average. Opcounters, connections, cache and disk queue depth have no `MAX_` measurement; the 2-day report has their 1-minute values.
+An hourly value hides the peaks inside the hour. For CPU, system memory used, swap used, and disk IOPS and latency, the tool takes the P95 and max from the Atlas `MAX_` measurement, at every granularity. The average stays the plain average. Opcounters, connections and cache have no `MAX_` measurement, and the tool does not read one for disk queue depth; the 2-day report has their 1-minute values.
 
 ### Output
 
