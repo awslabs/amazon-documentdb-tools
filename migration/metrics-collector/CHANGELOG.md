@@ -12,7 +12,8 @@ All notable changes to metrics_collector.py are documented here.
 - The default run (and `--all`) now collects two windows: 1-hour points over
   14 days (report `<cluster>-14d-...`) and 1-minute points over 2 days
   (report `<cluster>-2d-...`). A run without `--all`, `--granularity` or
-  `--period` is this default run.
+  `--period` is this default run. The per-process raw files hold the 14-day
+  window; the 2-day window is in its report.
 - For CPU, system memory used and swap used, the run also requests the Atlas
   `MAX_` measurement. P95 and max come from it, so hourly values do not hide
   peaks; the average stays the plain average.

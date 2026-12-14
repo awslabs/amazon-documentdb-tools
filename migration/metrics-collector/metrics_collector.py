@@ -5993,8 +5993,8 @@ def main():
 
     if args.all:
         runs = [
-            ("PT1H",  "P14D",  "14d"),
             ("PT1M",  "P2D",   "2d"),
+            ("PT1H",  "P14D",  "14d"),
         ]
         last_metrics, last_cs = None, None
         cached_cs = None
