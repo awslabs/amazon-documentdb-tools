@@ -169,11 +169,15 @@ https://cloud.mongodb.com/v2/abcdef0123456789abcdef01#/clusters
 
 Also available in **Project Settings** (gear icon, left sidebar).
 
-#### Step 3: Grant database user permissions
+#### Step 3: Create a database user for the run
 
-1. In Atlas: **Security** -> **Database Access** -> find your user -> **Edit**
+Use a dedicated user, not an application user.
+
+1. In Atlas: **Security** -> **Database Access** -> **Add New Database User**
 2. Give the user `clusterMonitor` and `readAnyDatabase` on the `admin` database
-3. Save
+3. Turn on **Restrict Access to Specific Clusters/Federated Database Instances** and select the target cluster
+4. Turn on **Temporary User** and select a duration, for example 1 day
+5. Save
 
 #### Step 4: Get the MongoDB connection URI
 
@@ -230,7 +234,7 @@ Collects 14 days of Atlas API metrics at 1-hour granularity and the last 2 days 
 
 1. Delete the API key that you created in Step 1, on the same API Keys page.
 2. Remove the run host IP from **Network Access** if you added it only for this run.
-3. Delete the database user if you created it only for this run. Else, rotate its password.
+3. Delete the database user from Step 3. If you added the roles to an existing user instead, remove the two roles and rotate its password.
 
 ### Debug / quick check
 

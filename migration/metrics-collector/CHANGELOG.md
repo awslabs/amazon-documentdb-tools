@@ -25,7 +25,9 @@ All notable changes to metrics_collector.py are documented here.
   warning says that Atlas returns only the retained part of the window.
 - The README, the help text and the runtime messages recommend
   `clusterMonitor` + `readAnyDatabase` for the Atlas database user instead of
-  `atlasAdmin`. The README has an "After the run" cleanup step.
+  `atlasAdmin`. README Step 3 creates a dedicated temporary user restricted to
+  the target cluster, and an "After the run" step removes the API key, the
+  Network Access entry and that user.
 - The help text and README say that `--all`, `--granularity` and `--period`
   apply to `--source atlas` only.
 
