@@ -232,7 +232,7 @@ Collects 14 days of Atlas API metrics at 1-hour granularity and the last 2 days 
 
 ### After the run
 
-1. Delete the API key that you created in Step 1, on the same API Keys page.
+1. Delete the API key that you created in Step 1 in the organization: **Identity & Access** -> **Applications** -> **API Keys** -> delete. This needs the Organization Owner role. Without it, remove the key from the project and ask an owner to delete it.
 2. Remove the run host IP from **Network Access** if you added it only for this run.
 3. Delete the database user from Step 3. If you used an existing user instead, set its roles back to the list it had before the run. Change its password only after you tell its owners and update every client that uses it.
 4. If you gave a user `atlasAdmin` for an earlier run of this tool, set its roles back to what it had before, or delete it if you created it only for that run.
@@ -257,7 +257,7 @@ Runs at 1-minute granularity over 48 hours. Takes roughly 5 minutes.
 | `--all` | No | Atlas only. Alias for the default run (1-hour points over 14 days plus 1-minute points over 2 days), kept so existing commands work. **Explicit `--granularity` and `--period` are ignored when `--all` is present.** |
 | `--compat` | No | Run DocumentDB operator and index compatibility checks against compat-tool's default (latest) version (requires MongoDB 5.0+) |
 | `--index-compat-from DIR` | No | Re-classify a stored index dump with no cluster connection |
-| `--granularity` | No | Atlas only. `PT10S` (M40+ clusters only, see [retention](#data-retention-per-granularity)), `PT1M`, `PT5M`, `PT1H`, `P1D`. Without it the run collects `PT1H` over `P14D` and `PT1M` over `P2D` |
+| `--granularity` | No | Atlas only. `PT10S` (M40+ clusters only, see [retention](#data-retention-per-granularity)), `PT1M`, `PT5M`, `PT1H`, `P1D`. Without it and without `--period`, the run collects `PT1M` over `P2D` and `PT1H` over `P14D` |
 | `--period` | No | Atlas only. ISO 8601 duration; the recommended period for `--granularity` from the table below. Accepts `P<n>Y`, `P<n>W`, `P<n>D`, `PT<n>H`, `PT<n>M`. Rejected at startup if unparseable. Warns if it exceeds retention. |
 | `--percentile` | No | Sizing percentile: 90, 95 (default), or 99 |
 | `--output` | No | Output directory (auto-generated if omitted) |

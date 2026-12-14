@@ -28,10 +28,10 @@ All notable changes to metrics_collector.py are documented here.
 - The README and the runtime messages recommend
   `clusterMonitor` + `readAnyDatabase` for the Atlas database user instead of
   `atlasAdmin`. README Step 3 creates a dedicated temporary user restricted to
-  the target cluster. An "After the run" step deletes the API key and that
-  user, removes the run host IP from Network Access if it was added only for
-  the run, and sets back the roles of a user that got `atlasAdmin` for an
-  earlier run.
+  the target cluster. An "After the run" step deletes the API key in the
+  organization (Organization Owner) and that user, removes the run host IP
+  from Network Access if it was added only for the run, and sets back the
+  roles of a user that got `atlasAdmin` for an earlier run.
 - The help text and README say that `--all`, `--granularity` and `--period`
   apply to `--source atlas` only.
 
