@@ -211,14 +211,43 @@ def scan_code(args, keywords):
             fileLineNum += 1
 
 
+def load_server_status_file(fileName):
+    # load the output of db.serverStatus() saved as JSON / extended JSON (e.g. mongosh EJSON.stringify(db.serverStatus()))
+    def ejsonHook(obj):
+        if len(obj) == 1:
+            for numKey in ['$numberLong','$numberInt']:
+                if numKey in obj:
+                    return int(obj[numKey])
+            if '$numberDouble' in obj:
+                return float(obj['$numberDouble'])
+        return obj
+
+    try:
+        with open(fileName, 'r') as fh:
+            serverStatus = json.load(fh, object_hook=ejsonHook)
+    except json.JSONDecodeError as e:
+        print("File {} is not valid JSON ({}). Save serverStatus with mongosh using EJSON.stringify(), see README.".format(fileName, e))
+        sys.exit(1)
+
+    if 'metrics' not in serverStatus or 'aggStageCounters' not in serverStatus['metrics'] or 'operatorCounters' not in serverStatus['metrics']:
+        print("File {} does not contain serverStatus metrics.aggStageCounters and metrics.operatorCounters".format(fileName))
+        sys.exit(1)
+
+    print(" + loaded serverStatus from file {} (host {})".format(fileName, serverStatus.get('host','unknown')))
+    return serverStatus
+
+
 def getOperatorsFromServer(args):
     fullListDict = {}
     filteredOpsList = ['$alwaysFalse','$alwaysTrue','$backupCursor','$backupCursorExtend','$const','$listCachedAndActiveUsers','$listCatalog','$listClusterCatalog','$mergeCursors','$operationMetrics',
                        '$queue','$searchBeta','$setMetadata','$setVariableFromSubPipeline']
 
-    client = pymongo.MongoClient(**ensureDirect(args.uri))
-    serverStatus = client.admin.command("serverStatus")
-    client.close()
+    if args.serverStatusFile is not None:
+        serverStatus = load_server_status_file(args.serverStatusFile)
+    else:
+        client = pymongo.MongoClient(**ensureDirect(args.uri))
+        serverStatus = client.admin.command("serverStatus")
+        client.close()
 
     # uptime
     upSeconds = serverStatus.get('uptime',-1)
@@ -273,6 +302,7 @@ def main(args):
     exclusiveGroup.add_argument("--directory", dest="scanDir", action="store", help="Directory containing profiled log files or source code files to scan for compatibility", required=False)
     exclusiveGroup.add_argument("--file", dest="scanFile", action="store", help="Specific log file or source code file to scan for compatibility", required=False)
     exclusiveGroup.add_argument("--uri", dest="uri", action="store", help="URI of MongoDB server for compatibility check", required=False)
+    exclusiveGroup.add_argument("--serverstatus-file", dest="serverStatusFile", action="store", help="File containing the JSON output of db.serverStatus() for compatibility check", required=False)
 
     parser.add_argument("--excluded-extensions", dest="excludedExtensions", action="store", default="NONE", help="Filename extensions to exclude from scanning, comma separated", required=False)
     parser.add_argument("--included-extensions", dest="includedExtensions", action="store", default="ALL", help="Filename extensions to include in scanning, comma separated", required=False)
@@ -286,11 +316,14 @@ def main(args):
     
     elif args.scanDir is not None and not os.path.isdir(args.scanDir):
         parser.error("unable to locate directory {}".format(args.scanDir))
+
+    elif args.serverStatusFile is not None and not os.path.isfile(args.serverStatusFile):
+        parser.error("unable to locate file {}".format(args.serverStatusFile))
         
     keywords = load_keywords()
 
 
-    if args.uri is not None:
+    if args.uri is not None or args.serverStatusFile is not None:
         # check for compatibility using db.serverStatus()
         print("Gathering usage data for analysis")
 
@@ -327,7 +360,7 @@ def main(args):
                 if (usageDict[thisKey] > 0) and (thisKey in keywords) and (keywords[thisKey][ver] == 'Yes'):
                     print("  {} | executed {} time(s)".format(thisKey,usageDict[thisKey]))
         else:
-            print("WARNING - No supported operators found, check that the URI provided is correct")
+            print("WARNING - No supported operators found, check that the URI or serverStatus file provided is correct")
 
         print("")
 
