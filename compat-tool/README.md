@@ -6,15 +6,16 @@ The tool checks **operators and aggregation stages only** (for example `$facet`,
 
 ## Choose a scan mode
 
-The tool has three modes. Each run uses exactly one of `--uri`, `--file`, or `--directory`.
+The tool has four modes. Each run uses exactly one of `--uri`, `--serverstatus-file`, `--file`, or `--directory`.
 
 | Mode | Option | What it examines | Best for | Requirements |
 |---|---|---|---|---|
 | Server counters | `--uri` | Operator usage counters from `db.serverStatus()` on a running server | The most accurate picture of what your workload actually executes | MongoDB 5.0 or later, `pymongo`, `serverStatus` permission |
+| Saved server counters | `--serverstatus-file` | The same counters, read from a file containing the saved output of `db.serverStatus()` | Customers who can't install or run the tool against their servers but can run `mongosh` | MongoDB 5.0 or later, `serverStatus` saved as JSON (see [Check saved serverStatus output](#check-saved-serverstatus-output---serverstatus-file)) |
 | Log files | `--file` or `--directory` | MongoDB log files with query logging enabled | MongoDB versions older than 5.0, or when you can't connect to the server directly | Query logging must be enabled beforehand (see [Scan MongoDB log files](#scan-mongodb-log-files)) |
 | Source code | `--file` or `--directory` | Your application's source files | Early assessment before you have a running workload to measure | None |
 
-If your source deployment runs MongoDB 5.0 or later, start with `--uri`. Scanning source code is a useful complement, but it can miss operators generated at runtime (see [Notes and limitations](#notes-and-limitations)).
+If your source deployment runs MongoDB 5.0 or later, start with `--uri` (or `--serverstatus-file` if you can't connect the tool to the server). Scanning source code is a useful complement, but it can miss operators generated at runtime (see [Notes and limitations](#notes-and-limitations)).
 
 ## Requirements
 
@@ -38,6 +39,11 @@ cd amazon-documentdb-tools/compat-tool/
 Scan a running MongoDB 5.0+ server:
 ```
 python3 compat.py --uri "mongodb://<username>:<password>@<hostname>:27017/admin"
+```
+
+Check a file containing saved `db.serverStatus()` output:
+```
+python3 compat.py --serverstatus-file serverStatus.json
 ```
 
 Scan a folder of log files or source code:
@@ -96,6 +102,41 @@ The following 5 supported operators were found:
 ```
 
 If an operator appears with `WARNING - operator is missing from compat tool`, the server reported an operator that the tool doesn't recognize yet. It is counted as unsupported. Please [open an issue](https://github.com/awslabs/amazon-documentdb-tools/issues) so it can be added.
+
+## Check saved serverStatus output (`--serverstatus-file`)
+
+Use this mode when the tool can't be installed on a machine that can reach the MongoDB servers, for example when the person who owns the servers is not the person running the compatibility assessment. Someone with access runs `serverStatus` with `mongosh` and sends the output file. The tool then performs the same analysis as `--uri`, without connecting to anything and without `pymongo`.
+
+### 1. Save the output of serverStatus
+
+On each server you want to measure (the primary, plus one secondary if your application reads from secondaries, as described in [How to run it](#how-to-run-it)), run:
+```
+mongosh "mongodb://<username>:<password>@<hostname>:27017/admin?directConnection=true" --quiet \
+  --eval 'EJSON.stringify(db.adminCommand({serverStatus: 1}))' > <hostname>_serverStatus.json
+```
+
+- The output must be **JSON**. Use `EJSON.stringify()` as shown. The default display output of `db.serverStatus()` in `mongosh` or the legacy `mongo` shell (with values such as `Long("12")` or `NumberLong(12)`) is not JSON and is rejected. Both relaxed and canonical extended JSON are accepted.
+- Connect with `directConnection=true` to a specific server, as with `--uri`. Counters are kept per server.
+- The same permission as `--uri` is needed (`clusterMonitor` includes it), and the server must run MongoDB 5.0 or later.
+- The file contains server details such as the hostname, version, and process statistics. It does not contain any documents or queries.
+
+### 2. Check the file
+
+```
+python3 compat.py --serverstatus-file <hostname>_serverStatus.json
+```
+
+The output has the same format as `--uri` mode. The `+ loaded serverStatus from file` line shows the host the file was captured on, and the uptime is the uptime at the time the output was saved:
+```
+Gathering usage data for analysis
+ + loaded serverStatus from file <hostname>_serverStatus.json (host <hostname>)
+ + database server has been up for 15.58 days
+ + database server major version is 7
+ + checking compatibility using db.serverStatus()
+...
+```
+
+Run the tool once per file. If the file is missing `metrics.aggStageCounters` or `metrics.operatorCounters`, or isn't valid JSON, the tool prints an error and exits with `1`.
 
 ## Scan MongoDB log files
 
@@ -242,6 +283,7 @@ The following 10 supported operators were found:
 | Option | Description |
 |---|---|
 | `--uri URI` | Connect to a MongoDB 5.0+ server and check the operators counted by `db.serverStatus()`. |
+| `--serverstatus-file FILE` | Check the operators counted in a file containing the JSON output of `db.serverStatus()` from a MongoDB 5.0+ server. Doesn't connect to any server or need `pymongo`. |
 | `--file FILE` | Scan a single log or source file. |
 | `--directory DIR` | Scan every file in a directory, including subdirectories and hidden files. Version control directories (`.git`, `.hg`, `.svn`) are always skipped. |
 | `--version VERSION` | Amazon DocumentDB version to check against. Default: `8.0.3`. |
@@ -249,7 +291,7 @@ The following 10 supported operators were found:
 | `--excluded-extensions LIST` | Comma-separated extensions to skip, without the dot (for example `txt,md`). Only used with `--directory`. |
 | `--excluded-directories LIST` | Comma-separated directories to skip, including their subdirectories. Paths are relative to the current directory (not to `--directory`) or absolute, for example `--directory app --excluded-directories app/node_modules`. A warning is printed for any path that doesn't exist. Only used with `--directory`. |
 
-`--uri`, `--file`, and `--directory` can't be combined. Exactly one is required.
+`--uri`, `--serverstatus-file`, `--file`, and `--directory` can't be combined. Exactly one is required.
 
 ### Supported Amazon DocumentDB versions
 
@@ -268,13 +310,13 @@ Values such as `5.0` or `8` are rejected. When a version has more than one value
 ## Understanding the results
 
 - **Unsupported operators** must be removed or rewritten before your application can run on the selected Amazon DocumentDB version.
-- **Supported operators** confirm that the scan found real queries. If none are found, the tool prints a warning: check that query logging was enabled, that the path is correct, or (for `--uri`) that you connected to the right server.
+- **Supported operators** confirm that the scan found real queries. If none are found, the tool prints a warning: check that query logging was enabled, that the path is correct, or (for `--uri` and `--serverstatus-file`) that you connected to, or saved the output from, the right server.
 - **Line numbers** (file scans only) show where each unsupported operator appears, so you can locate the queries to change.
 - **Skipped files** are files excluded by extension, or files that couldn't be read as text (for example compressed or binary files).
 
 ### Exit codes
 
-For `--file` and `--directory` scans, the tool exits with `1` if any unsupported operators were found and `0` otherwise, so you can use it as a check in CI. `--uri` mode always exits with `0` after a successful scan.
+For `--file` and `--directory` scans, the tool exits with `1` if any unsupported operators were found and `0` otherwise, so you can use it as a check in CI. `--uri` and `--serverstatus-file` modes always exit with `0` after a successful scan.
 
 ## Next steps
 
@@ -288,8 +330,8 @@ If unsupported operators are found:
 
 - **Source code and log scans are text matches.** The tool looks for operator names in the text, so:
   - **False positives** are possible when the same text appears in comments, strings, or shell/PHP/Perl variables (for example `$set` or `$in`).
-  - **False negatives** are possible when operators are built at runtime or generated by an ODM/query builder (for example Mongoose `.where('age').gt(21)` or Spring Data criteria), which never write the `$` operator in your code. Use `--uri` or log scanning to catch these.
-- **Server counters reflect only what has run** on that server since its last restart.
+  - **False negatives** are possible when operators are built at runtime or generated by an ODM/query builder (for example Mongoose `.where('age').gt(21)` or Spring Data criteria), which never write the `$` operator in your code. Use `--uri`, `--serverstatus-file`, or log scanning to catch these.
+- **Server counters reflect only what has run** on that server since its last restart (for `--serverstatus-file`, up to when the output was saved).
 - **Files are read as UTF-8.** Bytes that aren't valid UTF-8 are replaced rather than causing the file to be skipped, so files in other encodings (for example Latin-1) are still scanned. Files containing NUL bytes are treated as binary and skipped.
 - **Files are read fully into memory.** For very large log files, make sure enough RAM is available or split the files first.
 - **File contents are not logged or sent anywhere.** Files are opened read-only, and only the operator names, counts, file names, and line numbers are reported.
