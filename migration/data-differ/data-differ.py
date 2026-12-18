@@ -896,9 +896,14 @@ class BackgroundCount(threading.Thread):
 IGNORED_INDEX_FIELDS = ('ns', 'v')
 
 
+def without_ignored_index_fields(indexes):
+    return {name: {field: value for field, value in definition.items() if field not in IGNORED_INDEX_FIELDS}
+            for name, definition in indexes.items()}
+
+
 def index_differences(src_indexes, tgt_indexes):
-    exclude = [rf"root\[.+?\]\['{field}'\]" for field in IGNORED_INDEX_FIELDS]
-    return DeepDiff(src_indexes, tgt_indexes, verbose_level=2, exclude_regex_paths=exclude)
+    return DeepDiff(without_ignored_index_fields(src_indexes), without_ignored_index_fields(tgt_indexes),
+                    verbose_level=2)
 
 
 # Compare indexes between the two collections, the order of fields within an index key is significant

@@ -193,6 +193,28 @@ class TestIndexComparison(unittest.TestCase):
         tgt = {'_id_': self.DOCUMENTDB['_id_']}
         self.assertIn('dictionary_item_removed', dd.index_differences(self.MONGODB, tgt))
 
+    def test_top_level_version_and_namespace_values_ignored(self):
+        src = {'_id_': {'v': 2, 'key': [('_id', 1)], 'ns': 'db.coll'}}
+        tgt = {'_id_': {'v': 4, 'key': [('_id', 1)], 'ns': 'db.other'}}
+        self.assertFalse(dd.index_differences(src, tgt))
+
+    def assert_nested_option_difference_reported(self, option, src_value, tgt_value):
+        src = {**self.MONGODB, 'a_1': {'v': 2, 'key': [('a', 1)], option: src_value}}
+        tgt = {**self.DOCUMENTDB, 'a_1': {'v': 4, 'key': [('a', 1)], option: tgt_value, 'ns': 'db.coll'}}
+        self.assertIn('values_changed', dd.index_differences(src, tgt))
+
+    def test_nested_v_in_partial_filter_reported(self):
+        self.assert_nested_option_difference_reported('partialFilterExpression', {'v': {'$gt': 1}}, {'v': {'$gt': 2}})
+
+    def test_nested_v_in_text_weights_reported(self):
+        self.assert_nested_option_difference_reported('weights', {'v': 1}, {'v': 2})
+
+    def test_nested_v_in_wildcard_projection_reported(self):
+        self.assert_nested_option_difference_reported('wildcardProjection', {'v': 1}, {'v': 0})
+
+    def test_nested_ns_in_partial_filter_reported(self):
+        self.assert_nested_option_difference_reported('partialFilterExpression', {'ns': 1}, {'ns': 2})
+
 
 class TestDocumentComparison(unittest.TestCase):
 
