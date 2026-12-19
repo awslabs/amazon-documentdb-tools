@@ -55,7 +55,7 @@ from urllib.parse import quote
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.10.0"
+__version__ = "2.10.1"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -5337,6 +5337,19 @@ def _append_index_compat_to_summary(cluster_dir, target_version=None, max_rows=5
     return written
 
 
+def _user_database_names(uri):
+    import pymongo
+    client = pymongo.MongoClient(host=uri, appname="metrics-collector-index-compat",
+                                 serverSelectionTimeoutMS=5000)
+    try:
+        reply = client.admin.command(
+            "listDatabases", nameOnly=True,
+            filter={"name": {"$nin": ["admin", "config", "local"]}})
+    finally:
+        client.close()
+    return [d["name"] for d in reply.get("databases", [])]
+
+
 def _run_index_compat_scan(uri, cluster_dir, target_version=None):
     """Run index-tool against the live cluster and persist index_compat.json.
 
@@ -5355,10 +5368,13 @@ def _run_index_compat_scan(uri, cluster_dir, target_version=None):
          "--dir", str(meta_dir), "--uri", uri],
         capture_output=True, text=True, timeout=900)
     dumped = _dumped_namespaces(meta_dir)
-    if dump.returncode != 0 or not dumped:
+    if dump.returncode != 0 or (not dumped and _user_database_names(uri)):
         raise RuntimeError(
             f"index-tool --dump-indexes produced no metadata (rc={dump.returncode}). "
             f"tail: {(dump.stdout or dump.stderr).strip()[-600:]}")
+    if not dumped:
+        return _write_index_compat_report({}, dumped, cluster_dir, target_version,
+                                         source="index-tool --dump-indexes")
 
     show = subprocess.run(
         [sys.executable, str(tool), "--show-issues", "--dir", str(meta_dir)],

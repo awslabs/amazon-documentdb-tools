@@ -2,6 +2,19 @@
 
 All notable changes to metrics_collector.py are documented here.
 
+## [2.10.1] — 2026-12-19
+
+### Fixed — index compat scan on a cluster with no user collections
+
+- On a cluster with no user collection, index-tool `--dump-indexes` exits 0
+  and writes no namespace. The index compat step read this as a failed dump,
+  so `--compat` runs ended "COMPLETED WITH PARTIAL SUCCESS" with exit code 2.
+- When the dump exits 0 with no namespace, the step now sends one
+  `listDatabases` (admin, config and local excluded). With no user database,
+  it writes `index_compat.json` with 0 indexes and the step passes. With a
+  user database, the step still fails as before. A non-zero exit of
+  index-tool still fails the step.
+
 ## [2.10.0] — 2026-12-14
 
 ### Changed — Atlas windows that Atlas can fill (#253)
