@@ -441,15 +441,50 @@ class TestDumpPathSafetyIssue263(RunTestCase):
         self.assertEqual(len(self.errors(records)), 1)
         self.assertIn("collection 'x/../../escape' in database 'app'", self.errors(records)[0])
 
+    def test_dump_refuses_a_collection_name_with_a_separator_that_stays_inside(self):
+        os.makedirs(os.path.join(self.dump_dir, 'app', 'x'))
+        existing = os.path.join(self.dump_dir, 'app', 'y.metadata.json')
+        with open(existing, 'w') as handle:
+            handle.write('{"indexes": [], "options": {}}')
+
+        exit_code, records = self.dump({'app': ['x/../y']})
+
+        self.assertEqual(exit_code, 1)
+        with open(existing) as handle:
+            self.assertEqual(handle.read(), '{"indexes": [], "options": {}}')
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/x', 'dump/app/y.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'x/../y' in database 'app'", self.errors(records)[0])
+        self.assertIn('path separator', self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_with_a_separator_that_stays_inside(self):
+        exit_code, records = self.dump({'x/../app': ['ok']}, folders=['x'])
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/x'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database 'x/../app'", self.errors(records)[0])
+        self.assertIn('path separator', self.errors(records)[0])
+
+    def test_dump_refuses_the_alternate_separator(self):
+        with mock.patch.object(os, 'altsep', '\\'):
+            exit_code, records = self.dump({'app': ['ok', 'a\\b']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'a\\\\b' in database 'app'", self.errors(records)[0])
+
     def test_dump_keeps_names_that_stay_in_the_database_folder(self):
-        exit_code, records = self.dump({'app': ['events.', 'ok', 'x..y']})
+        exit_code, records = self.dump({'app': ['events.', '.lead', 'ok', 'x..y']})
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(self.errors(records), [])
-        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/events..metadata.json',
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/.lead.metadata.json',
+                                          'dump/app/events..metadata.json',
                                           'dump/app/ok.metadata.json', 'dump/app/x..y.metadata.json'])
         metadata = self.make_tool().get_metadata(self.dump_dir)
-        self.assertEqual(sorted(metadata['app']), ['events.', 'ok', 'x..y'])
+        self.assertEqual(sorted(metadata['app']), ['.lead', 'events.', 'ok', 'x..y'])
 
 
 if __name__ == '__main__':

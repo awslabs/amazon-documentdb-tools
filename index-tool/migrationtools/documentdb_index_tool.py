@@ -133,6 +133,12 @@ class DocumentDbIndexTool(IndexToolConstants):
             else:
                 raise
 
+    def _exit_if_path_separator(self, name, message, *args):
+        for separator in (os.sep, os.altsep):
+            if separator is not None and separator in name:
+                logging.error(message, *args, separator)
+                sys.exit(1)
+
     def _exit_unless_directly_inside(self, path, folder, message, *args):
         if os.path.dirname(os.path.abspath(path)) != os.path.abspath(folder):
             logging.error(message, *args)
@@ -265,6 +271,10 @@ class DocumentDbIndexTool(IndexToolConstants):
                 if database_name in self.DATABASES_TO_SKIP:
                     continue
 
+                self._exit_if_path_separator(
+                    database_name,
+                    "Cannot dump indexes of database %r: its name holds the path separator %r",
+                    database_name)
                 database_path = os.path.join(output_dir, database_name)
                 self._exit_unless_directly_inside(
                     database_path, output_dir,
@@ -290,6 +300,10 @@ class DocumentDbIndexTool(IndexToolConstants):
                         # system objects, skip to next collection
                         logging.debug("  skipping, system object")
                         continue
+                    self._exit_if_path_separator(
+                        collection_name,
+                        "Cannot dump indexes of collection %r in database %r: its name holds the path separator %r",
+                        collection_name, database_name)
                     collection_metadata_filename = "{}.{}".format(
                         collection_name, self.METADATA_FILE_SUFFIX_PATTERN)
                     collection_metadata_filepath = os.path.join(
