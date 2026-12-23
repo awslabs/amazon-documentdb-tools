@@ -23,9 +23,10 @@ from unittest import mock
 
 from pymongo.errors import ConnectionFailure, OperationFailure
 
-from .helpers import FakeConnection, ID_INDEX, IndexToolTestCase, fixture_path, write_metadata
+from .helpers import FakeConnection, ID_INDEX, IndexToolTestCase, ServerStub, fixture_path, write_metadata
 
 TOO_LONG_DB = 'd' * 64
+DOTTED_NAMES = ['events.', '.lead', 'ok']
 
 
 class RunTestCase(IndexToolTestCase):
@@ -260,6 +261,72 @@ class TestRestoreCommand(RunTestCase):
             tool.run()
         self.assertEqual(exit_.exception.code, 1)
         self.assertIn('Connection to instance failed', '\n'.join(logs.output))
+
+
+class TestDottedCollectionNamesIssue263(RunTestCase):
+
+    def server(self, batch_size=None):
+        indexes = [{'v': 2, 'key': {'_id': 1}, 'name': '_id_'}, {'v': 2, 'key': {'a': 1}, 'name': 'a_1'}]
+        return ServerStub({'app': {name: indexes for name in DOTTED_NAMES}}, batch_size)
+
+    def dump(self, stub):
+        self.dump_dir = self.make_temp_dir()
+        with stub.patched() as client:
+            exit_code, _records = self.run_tool(client, dump_indexes=True)
+        return exit_code
+
+    def test_dump_writes_every_collection_with_exact_names(self):
+        stub = self.server()
+
+        self.assertEqual(self.dump(stub), 0)
+
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dump_dir, 'app'))),
+                         ['.lead.metadata.json', 'events..metadata.json', 'ok.metadata.json'])
+        for name in DOTTED_NAMES:
+            with open(os.path.join(self.dump_dir, 'app', name + '.metadata.json')) as metadata_file:
+                indexes = json.load(metadata_file)['indexes']
+            self.assertEqual([(index['name'], index['ns']) for index in indexes],
+                             [('_id_', 'app.' + name), ('a_1', 'app.' + name)])
+        self.assertEqual([value for (_db, command, value, _kwargs) in stub.commands if command == 'listIndexes'],
+                         DOTTED_NAMES)
+
+    def test_dump_reads_every_index_batch(self):
+        stub = self.server(batch_size=1)
+
+        self.assertEqual(self.dump(stub), 0)
+
+        metadata = self.make_tool().get_metadata(self.dump_dir)
+        for name in DOTTED_NAMES:
+            self.assertEqual(list(metadata['app'][name]['indexes']), ['_id_', 'a_1'])
+        self.assertEqual([kwargs['collection'] for (_db, command, _value, kwargs) in stub.commands
+                          if command == 'getMore'], DOTTED_NAMES)
+
+    def test_dumped_metadata_loads_with_exact_names(self):
+        self.assertEqual(self.dump(self.server()), 0)
+
+        metadata = self.make_tool().get_metadata(self.dump_dir)
+
+        self.assertEqual(list(metadata), ['app'])
+        self.assertEqual(sorted(metadata['app']), sorted(DOTTED_NAMES))
+        for name in DOTTED_NAMES:
+            self.assertEqual(list(metadata['app'][name]['indexes']), ['_id_', 'a_1'])
+
+    def test_restore_sends_create_indexes_with_exact_names(self):
+        self.dump_dir = self.make_temp_dir()
+        for name in DOTTED_NAMES:
+            write_metadata(self.dump_dir, 'app', name, [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1', 'unique': True}])
+        stub = self.server()
+
+        with stub.patched() as client:
+            exit_code, _records = self.run_tool(client, restore_indexes=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(stub.created(), [('app', name, index) for name in sorted(DOTTED_NAMES)
+                                          for index in ['_id_', 'a_1']])
+        create_commands = [(value, kwargs['indexes']) for (_db, command, value, kwargs) in stub.commands
+                           if command == 'createIndexes']
+        self.assertIn(('events.', [{'key': {'a': 1}, 'name': 'a_1', 'unique': True, 'ns': 'app.events.'}]),
+                      create_commands)
 
 
 if __name__ == '__main__':

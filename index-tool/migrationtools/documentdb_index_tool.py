@@ -265,13 +265,14 @@ class DocumentDbIndexTool(IndexToolConstants):
                 if dry_run is not True:
                     self._mkdir_p(database_path)
 
+                database = connection[database_name]
+
                 # Write out each collection's stats in this database
-                for collection_name in connection[
-                        database_name].list_collection_names():
+                for collection_info in database.list_collections():
+                    collection_name = collection_info['name']
                     logging.debug("Collection: %s", collection_name)
                     collection_metadata = {}
-                    collection_metadata[self.OPTIONS] = connection[
-                        database_name][collection_name].options()
+                    collection_metadata[self.OPTIONS] = collection_info.get(self.OPTIONS, {})
                     if 'viewOn' in collection_metadata[self.OPTIONS]:
                         # views cannot have indexes, skip to next collection
                         logging.debug("  skipping, view not collection")
@@ -280,8 +281,12 @@ class DocumentDbIndexTool(IndexToolConstants):
                         # system objects, skip to next collection
                         logging.debug("  skipping, system object")
                         continue
-                    collection_indexes = connection[database_name][
-                        collection_name].list_indexes()
+                    index_reply = database.command('listIndexes', collection_name)
+                    collection_indexes = index_reply['cursor']['firstBatch']
+                    while index_reply['cursor']['id']:
+                        index_reply = database.command('getMore', index_reply['cursor']['id'],
+                                                       collection=collection_name)
+                        collection_indexes.extend(index_reply['cursor']['nextBatch'])
                     thisIndexes = []
                     for thisIndex in collection_indexes:
                         if "ns" not in thisIndex:
@@ -548,9 +553,10 @@ class DocumentDbIndexTool(IndexToolConstants):
                         else:
                             logging.debug("Adding index %s -> %s", keys_to_create,index_options)
                             database = connection[db_name]
-                            collection = database[collection_name]
+                            index_document = OrderedDict([(self.INDEX_KEY, OrderedDict(keys_to_create))])
+                            index_document.update(index_options)
                             try:
-                                collection.create_index(keys_to_create,**index_options)
+                                database.command('createIndexes', collection_name, indexes=[index_document])
                                 logging.info("%s.%s: added index: %s", db_name, collection_name, index_options[self.INDEX_NAME] )
                             except OperationFailure as ofe:
                                 if ofe.code == 100005 and ofe.details['errmsg'] == 'Too many collections, maximum allowed 100000':

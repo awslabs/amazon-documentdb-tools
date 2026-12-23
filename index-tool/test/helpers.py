@@ -15,6 +15,8 @@
 Shared helpers for the index-tool unit tests. Nothing here talks to a server.
 """
 
+import contextlib
+import copy
 import json
 import logging
 import os
@@ -22,6 +24,11 @@ import shutil
 import tempfile
 import unittest
 from argparse import Namespace
+from collections import OrderedDict
+from unittest import mock
+
+from pymongo import MongoClient
+from pymongo.database import Database
 
 from migrationtools import DocumentDbIndexTool
 
@@ -86,35 +93,84 @@ def write_metadata(root, db_name, collection_name, indexes, options=None, includ
 ID_INDEX = {'key': {'_id': 1}, 'name': '_id_'}
 
 
-class FakeCollection(object):
-    def __init__(self, connection, db_name, collection_name):
-        self._connection = connection
-        self._db_name = db_name
-        self._collection_name = collection_name
-
-    def create_index(self, keys, **options):
-        self._connection.create_index_calls.append(
-            (self._db_name, self._collection_name, list(keys), dict(options)))
-        failure = self._connection.failures.get(options.get('name'))
-        if failure is not None:
-            raise failure
-        return options.get('name')
-
-
 class FakeDatabase(object):
     def __init__(self, connection, db_name):
         self._connection = connection
         self._db_name = db_name
 
-    def __getitem__(self, collection_name):
-        return FakeCollection(self._connection, self._db_name, collection_name)
+    def command(self, command, value=1, **kwargs):
+        if command != 'createIndexes':
+            raise NotImplementedError(command)
+        for index in kwargs['indexes']:
+            options = OrderedDict(index)
+            keys = list(options.pop('key').items())
+            self._connection.create_index_calls.append((self._db_name, value, keys, dict(options)))
+            failure = self._connection.failures.get(options.get('name'))
+            if failure is not None:
+                raise failure
+        return {'ok': 1}
+
+
+class ServerStub(object):
+
+    def __init__(self, collections, batch_size=None):
+        self.collections = collections
+        self.batch_size = batch_size
+        self.commands = []
+        self._cursors = {}
+
+    def command(self, database, command, value=1, **kwargs):
+        self.commands.append((database.name, command, value, kwargs))
+        if command == {'listDatabases': 1}:
+            return {'databases': [{'name': name} for name in self.collections], 'ok': 1}
+        if command == 'listIndexes':
+            return self._batch(len(self.commands), copy.deepcopy(self.collections[database.name][value]),
+                               'firstBatch')
+        if command == 'getMore':
+            return self._batch(value, self._cursors.pop(value), 'nextBatch')
+        if command == 'createIndexes':
+            return {'ok': 1}
+        raise NotImplementedError(command)
+
+    def _batch(self, cursor_id, indexes, field):
+        size = self.batch_size or len(indexes)
+        if indexes[size:]:
+            self._cursors[cursor_id] = indexes[size:]
+        else:
+            cursor_id = 0
+        return {'cursor': {'id': cursor_id, field: indexes[:size]}, 'ok': 1}
+
+    def list_collections(self, database, **kwargs):
+        return iter([{'name': name, 'type': 'collection', 'options': {}}
+                     for name in self.collections[database.name]])
+
+    def list_collection_names(self, database, **kwargs):
+        return [info['name'] for info in self.list_collections(database)]
+
+    def created(self):
+        return sorted((db, collection, index['name'])
+                      for (db, command, collection, kwargs) in self.commands if command == 'createIndexes'
+                      for index in kwargs['indexes'])
+
+    @contextlib.contextmanager
+    def patched(self):
+        client = MongoClient('mongodb://localhost:1', connect=False, serverSelectionTimeoutMS=100)
+        try:
+            with mock.patch.object(Database, 'command', autospec=True, side_effect=self.command), \
+                    mock.patch.object(Database, 'list_collections', autospec=True,
+                                      side_effect=self.list_collections), \
+                    mock.patch.object(Database, 'list_collection_names', autospec=True,
+                                      side_effect=self.list_collection_names):
+                yield client
+        finally:
+            client.close()
 
 
 class FakeConnection(object):
     """
-    Stand-in for a MongoClient that records every create_index call as
+    Stand-in for a MongoClient that records every createIndexes command as
     (db_name, collection_name, keys, options). Map an index name to an exception in
-    `failures` to make create_index raise it for that index.
+    `failures` to make createIndexes raise it for that index.
     """
 
     def __init__(self, failures=None):
