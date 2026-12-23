@@ -79,6 +79,9 @@ def getData(appConfig):
 
     compressor = appConfig['compressor']
     sampleSize = appConfig['sampleSize']
+    threshold = appConfig.get('threshold')
+    if threshold is None:
+        threshold = {'lz4': 2032, 'zstd': 128}.get(compressor.split('-')[0])
 
     # log output to file
     logTimeStamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M%S')
@@ -86,12 +89,12 @@ def getData(appConfig):
     logFileHandle = open(logFileName, "w")
 
     # output miscellaneos parameters to csv
-    logFileHandle.write("{},{},{},{}\n".format('compressor','docsSampled','dictDocsSampled','dictBytes'))
-    logFileHandle.write("{},{:d},{:d},{:d}\n".format(compressor,sampleSize,appConfig['dictionarySampleSize'],appConfig['dictionarySize']))
+    logFileHandle.write("{},{},{},{},{}\n".format('compressor','docsSampled','dictDocsSampled','dictBytes','threshold'))
+    logFileHandle.write("{},{:d},{:d},{:d},{}\n".format(compressor,sampleSize,appConfig['dictionarySampleSize'],appConfig['dictionarySize'],'none' if threshold is None else threshold))
     logFileHandle.write("\n")
 
     # output header to csv
-    logFileHandle.write("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n".format('dbName','collName','numDocs','avgDocSize','sizeGB','storageGB','existingCompRatio','compEnabled','minSample','maxSample','avgSample','minComp','maxComp','avgComp','projectedCompRatio','exceptions','compTime(ms)'))
+    logFileHandle.write("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n".format('dbName','collName','numDocs','avgDocSize','sizeGB','storageGB','existingCompRatio','compEnabled','minSample','maxSample','avgSample','minComp','maxComp','avgComp','projectedCompRatio','exceptions','compTime(ms)','pctAboveThreshold'))
 
     # get databases - filter out admin, config, local, and system
     dbSkipList = ['admin','config','local','system']
@@ -143,6 +146,7 @@ def getData(appConfig):
                 minLz4Bytes = 999999999
                 maxLz4Bytes = 0
                 totLz4Bytes = 0
+                docsAboveThreshold = 0
                 totTimeMs = 0
                 totTimeNs = 0
 
@@ -205,6 +209,10 @@ def getData(appConfig):
                         totTimeNs += time.time_ns() - startTimeNs
 
                         lz4Bytes = len(compressed)
+                        if threshold is None or docBytes > threshold:
+                            docsAboveThreshold += 1
+                        else:
+                            lz4Bytes = docBytes
                         totLz4Bytes += lz4Bytes
                         if (lz4Bytes < minLz4Bytes):
                             minLz4Bytes = lz4Bytes
@@ -222,7 +230,9 @@ def getData(appConfig):
                     minLz4Bytes = 0
                     maxLz4Bytes = 0
                     lz4Ratio = 0.0
+                    pctAboveThreshold = 0.0
                 else:
+                    pctAboveThreshold = 100 * docsAboveThreshold / totDocs
                     avgDocBytes = int(totDocBytes / totDocs)
                     avgLz4Bytes = int(totLz4Bytes / totDocs)
                     if (avgLz4Bytes == 0):
@@ -230,8 +240,8 @@ def getData(appConfig):
                     else:
                         lz4Ratio = collectionAvgObjSize / avgLz4Bytes
 
-                logFileHandle.write("{},{},{:d},{:d},{:.4f},{:.4f},{:.4f},{},{:d},{:d},{:d},{:d},{:d},{:d},{:.4f},{:d},{:.4f}\n".format(thisDb['name'],thisColl['name'],collectionCount,
-                    collectionAvgObjSize,collectionSizeGB,collectionStorageSizeGB,collectionCompressionRatio,compCsvString,minDocBytes,maxDocBytes,avgDocBytes,minLz4Bytes,maxLz4Bytes,avgLz4Bytes,lz4Ratio,numExceptions,totTimeNs/1000000))
+                logFileHandle.write("{},{},{:d},{:d},{:.4f},{:.4f},{:.4f},{},{:d},{:d},{:d},{:d},{:d},{:d},{:.4f},{:d},{:.4f},{:.2f}\n".format(thisDb['name'],thisColl['name'],collectionCount,
+                    collectionAvgObjSize,collectionSizeGB,collectionStorageSizeGB,collectionCompressionRatio,compCsvString,minDocBytes,maxDocBytes,avgDocBytes,minLz4Bytes,maxLz4Bytes,avgLz4Bytes,lz4Ratio,numExceptions,totTimeNs/1000000,pctAboveThreshold))
 
 
     logFileHandle.close() 
@@ -280,7 +290,15 @@ def main():
                         default=4096,
                         help='Size of dictionary (bytes)')
 
+    parser.add_argument('--threshold',
+                        required=False,
+                        type=int,
+                        help='Compression threshold (bytes): documents at or below it count as uncompressed, default 2032 for lz4 and 128 for zstd compressors')
+
     args = parser.parse_args()
+
+    if args.threshold is not None and args.threshold < 0:
+        parser.error('--threshold must be 0 or greater')
     
     # check for minimum Python version
     MIN_PYTHON = (3, 7)
@@ -294,6 +312,7 @@ def main():
     appConfig['compressor'] = args.compressor
     appConfig['dictionarySampleSize'] = int(args.dictionary_sample_size)
     appConfig['dictionarySize'] = int(args.dictionary_size)
+    appConfig['threshold'] = args.threshold
 
     supportedCompressors=['lz4-fast','zstd-3-dict']
 
