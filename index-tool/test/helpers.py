@@ -29,6 +29,8 @@ from unittest import mock
 
 from pymongo import MongoClient
 from pymongo.database import Database
+from pymongo.errors import OperationFailure
+from pymongo.write_concern import WriteConcern
 
 from migrationtools import DocumentDbIndexTool
 
@@ -97,6 +99,7 @@ class FakeDatabase(object):
     def __init__(self, connection, db_name):
         self._connection = connection
         self._db_name = db_name
+        self.write_concern = WriteConcern()
 
     def command(self, command, value=1, **kwargs):
         if command != 'createIndexes':
@@ -113,9 +116,10 @@ class FakeDatabase(object):
 
 class ServerStub(object):
 
-    def __init__(self, collections, batch_size=None):
+    def __init__(self, collections, batch_size=None, list_indexes_failures=None):
         self.collections = collections
         self.batch_size = batch_size
+        self.list_indexes_failures = list_indexes_failures or {}
         self.commands = []
         self._cursors = {}
 
@@ -124,6 +128,8 @@ class ServerStub(object):
         if command == {'listDatabases': 1}:
             return {'databases': [{'name': name} for name in self.collections], 'ok': 1}
         if command == 'listIndexes':
+            if value in self.list_indexes_failures:
+                raise OperationFailure('listIndexes failed', self.list_indexes_failures[value])
             return self._batch(len(self.commands), copy.deepcopy(self.collections[database.name][value]),
                                'firstBatch')
         if command == 'getMore':
@@ -153,8 +159,8 @@ class ServerStub(object):
                       for index in kwargs['indexes'])
 
     @contextlib.contextmanager
-    def patched(self):
-        client = MongoClient('mongodb://localhost:1', connect=False, serverSelectionTimeoutMS=100)
+    def patched(self, uri='mongodb://localhost:1'):
+        client = MongoClient(uri, connect=False, serverSelectionTimeoutMS=100)
         try:
             with mock.patch.object(Database, 'command', autospec=True, side_effect=self.command), \
                     mock.patch.object(Database, 'list_collections', autospec=True,

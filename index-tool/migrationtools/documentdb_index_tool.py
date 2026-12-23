@@ -281,7 +281,12 @@ class DocumentDbIndexTool(IndexToolConstants):
                         # system objects, skip to next collection
                         logging.debug("  skipping, system object")
                         continue
-                    index_reply = database.command('listIndexes', collection_name)
+                    try:
+                        index_reply = database.command('listIndexes', collection_name)
+                    except OperationFailure as ofe:
+                        if ofe.code != 26:
+                            raise
+                        index_reply = {'cursor': {'id': 0, 'firstBatch': []}}
                     collection_indexes = index_reply['cursor']['firstBatch']
                     while index_reply['cursor']['id']:
                         index_reply = database.command('getMore', index_reply['cursor']['id'],
@@ -555,8 +560,12 @@ class DocumentDbIndexTool(IndexToolConstants):
                             database = connection[db_name]
                             index_document = OrderedDict([(self.INDEX_KEY, OrderedDict(keys_to_create))])
                             index_document.update(index_options)
+                            command_options = {}
+                            if not database.write_concern.is_server_default:
+                                command_options['writeConcern'] = database.write_concern.document
                             try:
-                                database.command('createIndexes', collection_name, indexes=[index_document])
+                                database.command('createIndexes', collection_name, indexes=[index_document],
+                                                 **command_options)
                                 logging.info("%s.%s: added index: %s", db_name, collection_name, index_options[self.INDEX_NAME] )
                             except OperationFailure as ofe:
                                 if ofe.code == 100005 and ofe.details['errmsg'] == 'Too many collections, maximum allowed 100000':

@@ -328,6 +328,51 @@ class TestDottedCollectionNamesIssue263(RunTestCase):
         self.assertIn(('events.', [{'key': {'a': 1}, 'name': 'a_1', 'unique': True, 'ns': 'app.events.'}]),
                       create_commands)
 
+    def test_dump_records_no_indexes_for_a_dropped_collection(self):
+        stub = ServerStub(self.server().collections, list_indexes_failures={'.lead': 26})
+
+        self.assertEqual(self.dump(stub), 0)
+
+        indexes = {}
+        for name in DOTTED_NAMES:
+            with open(os.path.join(self.dump_dir, 'app', name + '.metadata.json')) as metadata_file:
+                indexes[name] = [index['name'] for index in json.load(metadata_file)['indexes']]
+        self.assertEqual(indexes, {'events.': ['_id_', 'a_1'], '.lead': [], 'ok': ['_id_', 'a_1']})
+        self.assertEqual([value for (_db, command, value, _kwargs) in stub.commands if command == 'listIndexes'],
+                         DOTTED_NAMES)
+
+    def test_dump_exits_on_any_other_list_indexes_failure(self):
+        stub = ServerStub(self.server().collections, list_indexes_failures={'.lead': 13})
+
+        self.assertEqual(self.dump(stub), 1)
+
+        self.assertEqual(os.listdir(os.path.join(self.dump_dir, 'app')), ['events..metadata.json'])
+
+    def restore_write_concerns(self, uri):
+        self.dump_dir = self.make_temp_dir()
+        for name in DOTTED_NAMES:
+            write_metadata(self.dump_dir, 'app', name, [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1'}])
+        stub = self.server()
+        with stub.patched(uri) as client:
+            exit_code, _records = self.run_tool(client, restore_indexes=True)
+            client_write_concern = client['app'].write_concern.document
+        self.assertEqual(exit_code, 0)
+        create_kwargs = [kwargs for (_db, command, _value, kwargs) in stub.commands if command == 'createIndexes']
+        self.assertEqual(len(create_kwargs), 2 * len(DOTTED_NAMES))
+        return client_write_concern, [kwargs.get('writeConcern') for kwargs in create_kwargs]
+
+    def test_restore_sends_the_uri_write_concern(self):
+        client_write_concern, sent = self.restore_write_concerns('mongodb://localhost:1/?w=majority&wtimeoutMS=5000')
+
+        self.assertEqual(client_write_concern, {'w': 'majority', 'wtimeout': 5000})
+        self.assertEqual(sent, [client_write_concern] * 2 * len(DOTTED_NAMES))
+
+    def test_restore_sends_no_write_concern_by_default(self):
+        client_write_concern, sent = self.restore_write_concerns('mongodb://localhost:1')
+
+        self.assertEqual(client_write_concern, {})
+        self.assertEqual(sent, [None] * 2 * len(DOTTED_NAMES))
+
 
 if __name__ == '__main__':
     unittest.main()
