@@ -26,7 +26,8 @@ import random
 
 from bson.json_util import JSONOptions, dumps, loads
 from pymongo import MongoClient
-from pymongo.errors import (ConnectionFailure, OperationFailure, ServerSelectionTimeoutError)
+from pymongo.errors import (ConnectionFailure, OperationFailure, ServerSelectionTimeoutError, WriteConcernError,
+                            WTimeoutError)
 from collections import OrderedDict
 
 alphabet = string.ascii_lowercase + string.digits 
@@ -133,10 +134,10 @@ class DocumentDbIndexTool(IndexToolConstants):
             else:
                 raise
 
-    def _exit_if_path_separator(self, name, message, *args):
-        for separator in (os.sep, os.altsep):
-            if separator is not None and separator in name:
-                logging.error(message, *args, separator)
+    def _exit_if_path_part(self, name, message, *args):
+        for part in (os.sep, os.altsep, os.path.splitdrive(name)[0]):
+            if part and part in name:
+                logging.error(message, *args, part)
                 sys.exit(1)
 
     def _exit_unless_directly_inside(self, path, folder, message, *args):
@@ -271,9 +272,9 @@ class DocumentDbIndexTool(IndexToolConstants):
                 if database_name in self.DATABASES_TO_SKIP:
                     continue
 
-                self._exit_if_path_separator(
+                self._exit_if_path_part(
                     database_name,
-                    "Cannot dump indexes of database %r: its name holds the path separator %r",
+                    "Cannot dump indexes of database %r: its name holds the path part %r",
                     database_name)
                 database_path = os.path.join(output_dir, database_name)
                 self._exit_unless_directly_inside(
@@ -300,9 +301,9 @@ class DocumentDbIndexTool(IndexToolConstants):
                         # system objects, skip to next collection
                         logging.debug("  skipping, system object")
                         continue
-                    self._exit_if_path_separator(
+                    self._exit_if_path_part(
                         collection_name,
-                        "Cannot dump indexes of collection %r in database %r: its name holds the path separator %r",
+                        "Cannot dump indexes of collection %r in database %r: its name holds the path part %r",
                         collection_name, database_name)
                     collection_metadata_filename = "{}.{}".format(
                         collection_name, self.METADATA_FILE_SUFFIX_PATTERN)
@@ -591,8 +592,15 @@ class DocumentDbIndexTool(IndexToolConstants):
                             if not database.write_concern.is_server_default:
                                 command_options['writeConcern'] = database.write_concern.document
                             try:
-                                database.command('createIndexes', collection_name, indexes=[index_document],
-                                                 **command_options)
+                                reply = database.command('createIndexes', collection_name, indexes=[index_document],
+                                                         **command_options)
+                                if 'writeConcernError' in reply:
+                                    error = reply['writeConcernError']
+                                    if reply.get('errorLabels'):
+                                        error.update({'errorLabels': reply['errorLabels']})
+                                    if error.get('code') == 50 or ('errInfo' in error and error['errInfo'].get('wtimeout')):
+                                        raise WTimeoutError(error.get('errmsg'), error.get('code'), error)
+                                    raise WriteConcernError(error.get('errmsg'), error.get('code'), error)
                                 logging.info("%s.%s: added index: %s", db_name, collection_name, index_options[self.INDEX_NAME] )
                             except OperationFailure as ofe:
                                 if ofe.code == 100005 and ofe.details['errmsg'] == 'Too many collections, maximum allowed 100000':

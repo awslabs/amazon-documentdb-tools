@@ -17,11 +17,12 @@ End-to-end tests of DocumentDbIndexTool.run() for --show-issues, --show-compatib
 """
 
 import json
+import ntpath
 import os
 import unittest
 from unittest import mock
 
-from pymongo.errors import ConnectionFailure, OperationFailure
+from pymongo.errors import ConnectionFailure, OperationFailure, WriteConcernError, WTimeoutError
 
 from .helpers import FakeConnection, ID_INDEX, IndexToolTestCase, ServerStub, fixture_path, write_metadata
 
@@ -373,6 +374,47 @@ class TestDottedCollectionNamesIssue263(RunTestCase):
         self.assertEqual(client_write_concern, {})
         self.assertEqual(sent, [None] * 2 * len(DOTTED_NAMES))
 
+    def restore_with_reply(self, reply, **arg_overrides):
+        self.dump_dir = self.make_temp_dir()
+        for name in DOTTED_NAMES:
+            write_metadata(self.dump_dir, 'app', name, [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1'}])
+        stub = ServerStub(self.server().collections, create_indexes_reply=reply)
+        with stub.patched('mongodb://localhost:1/?w=majority&wtimeoutMS=5000') as client:
+            return stub, self.run_tool(client, restore_indexes=True, **arg_overrides)
+
+    def test_restore_raises_a_write_concern_error(self):
+        reply = {'ok': 1, 'errorLabels': ['RetryableWriteError'],
+                 'writeConcernError': {'code': 64, 'codeName': 'WriteConcernFailed', 'errmsg': 'not enough nodes'}}
+
+        with self.assertRaises(WriteConcernError) as raised:
+            self.restore_with_reply(reply)
+
+        self.assertIs(type(raised.exception), WriteConcernError)
+        self.assertEqual(raised.exception.code, 64)
+        self.assertEqual(raised.exception.details['errorLabels'], ['RetryableWriteError'])
+
+    def test_restore_raises_a_write_concern_timeout(self):
+        reply = {'ok': 1, 'writeConcernError': {'code': 64, 'codeName': 'WriteConcernFailed',
+                                                'errmsg': 'waiting for replication timed out',
+                                                'errInfo': {'wtimeout': True}}}
+
+        with self.assertRaises(WTimeoutError) as raised:
+            self.restore_with_reply(reply)
+
+        self.assertEqual(raised.exception.code, 64)
+
+    def test_restore_skips_an_index_with_a_write_concern_error(self):
+        reply = {'ok': 1, 'writeConcernError': {'code': 64, 'codeName': 'WriteConcernFailed', 'errmsg': 'not enough nodes'}}
+
+        stub, (exit_code, records) = self.restore_with_reply(reply, skip_incompatible=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(stub.created()), 2 * len(DOTTED_NAMES))
+        messages = [record.getMessage() for record in records]
+        self.assertEqual([message for message in messages if 'added index' in message], [])
+        self.assertEqual(len([record for record in records if record.levelname == 'WARNING'
+                              and 'not enough nodes' in record.getMessage()]), 2 * len(DOTTED_NAMES))
+
 
 class TestDumpPathSafetyIssue263(RunTestCase):
 
@@ -455,7 +497,7 @@ class TestDumpPathSafetyIssue263(RunTestCase):
         self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/x', 'dump/app/y.metadata.json'])
         self.assertEqual(len(self.errors(records)), 1)
         self.assertIn("collection 'x/../y' in database 'app'", self.errors(records)[0])
-        self.assertIn('path separator', self.errors(records)[0])
+        self.assertIn("path part '/'", self.errors(records)[0])
 
     def test_dump_refuses_a_database_name_with_a_separator_that_stays_inside(self):
         exit_code, records = self.dump({'x/../app': ['ok']}, folders=['x'])
@@ -464,7 +506,7 @@ class TestDumpPathSafetyIssue263(RunTestCase):
         self.assertEqual(self.entries(), ['dump', 'dump/x'])
         self.assertEqual(len(self.errors(records)), 1)
         self.assertIn("database 'x/../app'", self.errors(records)[0])
-        self.assertIn('path separator', self.errors(records)[0])
+        self.assertIn("path part '/'", self.errors(records)[0])
 
     def test_dump_refuses_the_alternate_separator(self):
         with mock.patch.object(os, 'altsep', '\\'):
@@ -474,6 +516,44 @@ class TestDumpPathSafetyIssue263(RunTestCase):
         self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json'])
         self.assertEqual(len(self.errors(records)), 1)
         self.assertIn("collection 'a\\\\b' in database 'app'", self.errors(records)[0])
+
+    def test_dump_refuses_a_collection_name_with_a_drive(self):
+        with mock.patch.object(os.path, 'splitdrive', ntpath.splitdrive):
+            exit_code, records = self.dump({'app': ['ok', 'C:x']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'C:x' in database 'app'", self.errors(records)[0])
+        self.assertIn("path part 'C:'", self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_with_a_drive(self):
+        with mock.patch.object(os.path, 'splitdrive', ntpath.splitdrive):
+            exit_code, records = self.dump({'C:app': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database 'C:app'", self.errors(records)[0])
+        self.assertIn("path part 'C:'", self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_that_is_the_output_folder(self):
+        exit_code, records = self.dump({'.': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database '.'", self.errors(records)[0])
+        self.assertIn('is not directly inside the output folder', self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_that_is_the_parent_folder(self):
+        exit_code, records = self.dump({'..': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database '..'", self.errors(records)[0])
+        self.assertIn('is not directly inside the output folder', self.errors(records)[0])
 
     def test_dump_keeps_names_that_stay_in_the_database_folder(self):
         exit_code, records = self.dump({'app': ['events.', '.lead', 'ok', 'x..y']})

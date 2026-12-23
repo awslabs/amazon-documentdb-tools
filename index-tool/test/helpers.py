@@ -116,10 +116,11 @@ class FakeDatabase(object):
 
 class ServerStub(object):
 
-    def __init__(self, collections, batch_size=None, list_indexes_failures=None):
+    def __init__(self, collections, batch_size=None, list_indexes_failures=None, create_indexes_reply=None):
         self.collections = collections
         self.batch_size = batch_size
         self.list_indexes_failures = list_indexes_failures or {}
+        self.create_indexes_reply = create_indexes_reply or {'ok': 1}
         self.commands = []
         self._cursors = {}
 
@@ -135,7 +136,7 @@ class ServerStub(object):
         if command == 'getMore':
             return self._batch(value, self._cursors.pop(value), 'nextBatch')
         if command == 'createIndexes':
-            return {'ok': 1}
+            return copy.deepcopy(self.create_indexes_reply)
         raise NotImplementedError(command)
 
     def _batch(self, cursor_id, indexes, field):
