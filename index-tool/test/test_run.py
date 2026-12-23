@@ -17,15 +17,17 @@ End-to-end tests of DocumentDbIndexTool.run() for --show-issues, --show-compatib
 """
 
 import json
+import ntpath
 import os
 import unittest
 from unittest import mock
 
-from pymongo.errors import ConnectionFailure, OperationFailure
+from pymongo.errors import ConnectionFailure, OperationFailure, WriteConcernError, WTimeoutError
 
-from .helpers import FakeConnection, ID_INDEX, IndexToolTestCase, fixture_path, write_metadata
+from .helpers import FakeConnection, ID_INDEX, IndexToolTestCase, ServerStub, fixture_path, write_metadata
 
 TOO_LONG_DB = 'd' * 64
+DOTTED_NAMES = ['events.', '.lead', 'ok']
 
 
 class RunTestCase(IndexToolTestCase):
@@ -260,6 +262,309 @@ class TestRestoreCommand(RunTestCase):
             tool.run()
         self.assertEqual(exit_.exception.code, 1)
         self.assertIn('Connection to instance failed', '\n'.join(logs.output))
+
+
+class TestDottedCollectionNamesIssue263(RunTestCase):
+
+    def server(self, batch_size=None):
+        indexes = [{'v': 2, 'key': {'_id': 1}, 'name': '_id_'}, {'v': 2, 'key': {'a': 1}, 'name': 'a_1'}]
+        return ServerStub({'app': {name: indexes for name in DOTTED_NAMES}}, batch_size)
+
+    def dump(self, stub):
+        self.dump_dir = self.make_temp_dir()
+        with stub.patched() as client:
+            exit_code, _records = self.run_tool(client, dump_indexes=True)
+        return exit_code
+
+    def test_dump_writes_every_collection_with_exact_names(self):
+        stub = self.server()
+
+        self.assertEqual(self.dump(stub), 0)
+
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dump_dir, 'app'))),
+                         ['.lead.metadata.json', 'events..metadata.json', 'ok.metadata.json'])
+        for name in DOTTED_NAMES:
+            with open(os.path.join(self.dump_dir, 'app', name + '.metadata.json')) as metadata_file:
+                indexes = json.load(metadata_file)['indexes']
+            self.assertEqual([(index['name'], index['ns']) for index in indexes],
+                             [('_id_', 'app.' + name), ('a_1', 'app.' + name)])
+        self.assertEqual([value for (_db, command, value, _kwargs) in stub.commands if command == 'listIndexes'],
+                         DOTTED_NAMES)
+
+    def test_dump_reads_every_index_batch(self):
+        stub = self.server(batch_size=1)
+
+        self.assertEqual(self.dump(stub), 0)
+
+        metadata = self.make_tool().get_metadata(self.dump_dir)
+        for name in DOTTED_NAMES:
+            self.assertEqual(list(metadata['app'][name]['indexes']), ['_id_', 'a_1'])
+        self.assertEqual([kwargs['collection'] for (_db, command, _value, kwargs) in stub.commands
+                          if command == 'getMore'], DOTTED_NAMES)
+
+    def test_dumped_metadata_loads_with_exact_names(self):
+        self.assertEqual(self.dump(self.server()), 0)
+
+        metadata = self.make_tool().get_metadata(self.dump_dir)
+
+        self.assertEqual(list(metadata), ['app'])
+        self.assertEqual(sorted(metadata['app']), sorted(DOTTED_NAMES))
+        for name in DOTTED_NAMES:
+            self.assertEqual(list(metadata['app'][name]['indexes']), ['_id_', 'a_1'])
+
+    def test_restore_sends_create_indexes_with_exact_names(self):
+        self.dump_dir = self.make_temp_dir()
+        for name in DOTTED_NAMES:
+            write_metadata(self.dump_dir, 'app', name, [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1', 'unique': True}])
+        stub = self.server()
+
+        with stub.patched() as client:
+            exit_code, _records = self.run_tool(client, restore_indexes=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(stub.created(), [('app', name, index) for name in sorted(DOTTED_NAMES)
+                                          for index in ['_id_', 'a_1']])
+        create_commands = [(value, kwargs['indexes']) for (_db, command, value, kwargs) in stub.commands
+                           if command == 'createIndexes']
+        self.assertIn(('events.', [{'key': {'a': 1}, 'name': 'a_1', 'unique': True, 'ns': 'app.events.'}]),
+                      create_commands)
+
+    def test_dump_records_no_indexes_for_a_dropped_collection(self):
+        stub = ServerStub(self.server().collections, list_indexes_failures={'.lead': 26})
+
+        self.assertEqual(self.dump(stub), 0)
+
+        indexes = {}
+        for name in DOTTED_NAMES:
+            with open(os.path.join(self.dump_dir, 'app', name + '.metadata.json')) as metadata_file:
+                indexes[name] = [index['name'] for index in json.load(metadata_file)['indexes']]
+        self.assertEqual(indexes, {'events.': ['_id_', 'a_1'], '.lead': [], 'ok': ['_id_', 'a_1']})
+        self.assertEqual([value for (_db, command, value, _kwargs) in stub.commands if command == 'listIndexes'],
+                         DOTTED_NAMES)
+
+    def test_dump_exits_on_any_other_list_indexes_failure(self):
+        stub = ServerStub(self.server().collections, list_indexes_failures={'.lead': 13})
+
+        self.assertEqual(self.dump(stub), 1)
+
+        self.assertEqual(os.listdir(os.path.join(self.dump_dir, 'app')), ['events..metadata.json'])
+
+    def restore_write_concerns(self, uri):
+        self.dump_dir = self.make_temp_dir()
+        for name in DOTTED_NAMES:
+            write_metadata(self.dump_dir, 'app', name, [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1'}])
+        stub = self.server()
+        with stub.patched(uri) as client:
+            exit_code, _records = self.run_tool(client, restore_indexes=True)
+            client_write_concern = client['app'].write_concern.document
+        self.assertEqual(exit_code, 0)
+        create_kwargs = [kwargs for (_db, command, _value, kwargs) in stub.commands if command == 'createIndexes']
+        self.assertEqual(len(create_kwargs), 2 * len(DOTTED_NAMES))
+        return client_write_concern, [kwargs.get('writeConcern') for kwargs in create_kwargs]
+
+    def test_restore_sends_the_uri_write_concern(self):
+        client_write_concern, sent = self.restore_write_concerns('mongodb://localhost:1/?w=majority&wtimeoutMS=5000')
+
+        self.assertEqual(client_write_concern, {'w': 'majority', 'wtimeout': 5000})
+        self.assertEqual(sent, [client_write_concern] * 2 * len(DOTTED_NAMES))
+
+    def test_restore_sends_no_write_concern_by_default(self):
+        client_write_concern, sent = self.restore_write_concerns('mongodb://localhost:1')
+
+        self.assertEqual(client_write_concern, {})
+        self.assertEqual(sent, [None] * 2 * len(DOTTED_NAMES))
+
+    def restore_with_reply(self, reply, **arg_overrides):
+        self.dump_dir = self.make_temp_dir()
+        for name in DOTTED_NAMES:
+            write_metadata(self.dump_dir, 'app', name, [ID_INDEX, {'key': {'a': 1}, 'name': 'a_1'}])
+        stub = ServerStub(self.server().collections, create_indexes_reply=reply)
+        with stub.patched('mongodb://localhost:1/?w=majority&wtimeoutMS=5000') as client:
+            return stub, self.run_tool(client, restore_indexes=True, **arg_overrides)
+
+    def test_restore_raises_a_write_concern_error(self):
+        reply = {'ok': 1, 'errorLabels': ['RetryableWriteError'],
+                 'writeConcernError': {'code': 64, 'codeName': 'WriteConcernFailed', 'errmsg': 'not enough nodes'}}
+
+        with self.assertRaises(WriteConcernError) as raised:
+            self.restore_with_reply(reply)
+
+        self.assertIs(type(raised.exception), WriteConcernError)
+        self.assertEqual(raised.exception.code, 64)
+        self.assertEqual(raised.exception.details['errorLabels'], ['RetryableWriteError'])
+
+    def test_restore_raises_a_write_concern_timeout(self):
+        reply = {'ok': 1, 'writeConcernError': {'code': 64, 'codeName': 'WriteConcernFailed',
+                                                'errmsg': 'waiting for replication timed out',
+                                                'errInfo': {'wtimeout': True}}}
+
+        with self.assertRaises(WTimeoutError) as raised:
+            self.restore_with_reply(reply)
+
+        self.assertEqual(raised.exception.code, 64)
+
+    def test_restore_skips_an_index_with_a_write_concern_error(self):
+        reply = {'ok': 1, 'writeConcernError': {'code': 64, 'codeName': 'WriteConcernFailed', 'errmsg': 'not enough nodes'}}
+
+        stub, (exit_code, records) = self.restore_with_reply(reply, skip_incompatible=True)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(stub.created()), 2 * len(DOTTED_NAMES))
+        messages = [record.getMessage() for record in records]
+        self.assertEqual([message for message in messages if 'added index' in message], [])
+        self.assertEqual(len([record for record in records if record.levelname == 'WARNING'
+                              and 'not enough nodes' in record.getMessage()]), 2 * len(DOTTED_NAMES))
+
+
+class TestDumpPathSafetyIssue263(RunTestCase):
+
+    INDEXES = [{'v': 2, 'key': {'_id': 1}, 'name': '_id_'}]
+
+    def setUp(self):
+        super(TestDumpPathSafetyIssue263, self).setUp()
+        self.root = self.make_temp_dir()
+        self.dump_dir = os.path.join(self.root, 'dump')
+        os.mkdir(self.dump_dir)
+
+    def dump(self, collections, folders=(), **arg_overrides):
+        for folder in folders:
+            os.makedirs(os.path.join(self.dump_dir, folder))
+        stub = ServerStub({db: {name: self.INDEXES for name in names} for db, names in collections.items()})
+        with stub.patched() as client:
+            return self.run_tool(client, dump_indexes=True, **arg_overrides)
+
+    def entries(self):
+        return sorted(os.path.relpath(os.path.join(dirpath, name), self.root)
+                      for dirpath, dirnames, filenames in os.walk(self.root)
+                      for name in dirnames + filenames)
+
+    @staticmethod
+    def errors(records):
+        return [record.getMessage() for record in records if record.levelname == 'ERROR']
+
+    def test_dump_refuses_a_collection_name_that_leaves_the_database_folder(self):
+        exit_code, records = self.dump({'app': ['ok', 'x/../../escape']}, folders=['app/x'])
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json', 'dump/app/x'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'x/../../escape' in database 'app'", self.errors(records)[0])
+
+    def test_dump_refuses_an_absolute_collection_name(self):
+        exit_code, records = self.dump({'app': ['ok', os.path.join(self.root, 'escape')]})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+
+    def test_dump_refuses_a_collection_name_with_a_folder(self):
+        exit_code, records = self.dump({'app': ['a/b']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'a/b' in database 'app'", self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_that_leaves_the_output_folder(self):
+        exit_code, records = self.dump({'x/../../escape': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database 'x/../../escape'", self.errors(records)[0])
+
+    def test_dry_run_refuses_before_printing(self):
+        exit_code, records = self.dump({'app': ['x/../../escape']}, dry_run=True)
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual([record.getMessage() for record in records
+                          if 'escape' in record.getMessage() and record.levelname != 'ERROR'], [])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'x/../../escape' in database 'app'", self.errors(records)[0])
+
+    def test_dump_refuses_a_collection_name_with_a_separator_that_stays_inside(self):
+        os.makedirs(os.path.join(self.dump_dir, 'app', 'x'))
+        existing = os.path.join(self.dump_dir, 'app', 'y.metadata.json')
+        with open(existing, 'w') as handle:
+            handle.write('{"indexes": [], "options": {}}')
+
+        exit_code, records = self.dump({'app': ['x/../y']})
+
+        self.assertEqual(exit_code, 1)
+        with open(existing) as handle:
+            self.assertEqual(handle.read(), '{"indexes": [], "options": {}}')
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/x', 'dump/app/y.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'x/../y' in database 'app'", self.errors(records)[0])
+        self.assertIn("path part '/'", self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_with_a_separator_that_stays_inside(self):
+        exit_code, records = self.dump({'x/../app': ['ok']}, folders=['x'])
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/x'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database 'x/../app'", self.errors(records)[0])
+        self.assertIn("path part '/'", self.errors(records)[0])
+
+    def test_dump_refuses_the_alternate_separator(self):
+        with mock.patch.object(os, 'altsep', '\\'):
+            exit_code, records = self.dump({'app': ['ok', 'a\\b']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'a\\\\b' in database 'app'", self.errors(records)[0])
+
+    def test_dump_refuses_a_collection_name_with_a_drive(self):
+        with mock.patch.object(os.path, 'splitdrive', ntpath.splitdrive):
+            exit_code, records = self.dump({'app': ['ok', 'C:x']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'C:x' in database 'app'", self.errors(records)[0])
+        self.assertIn("path part 'C:'", self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_with_a_drive(self):
+        with mock.patch.object(os.path, 'splitdrive', ntpath.splitdrive):
+            exit_code, records = self.dump({'C:app': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database 'C:app'", self.errors(records)[0])
+        self.assertIn("path part 'C:'", self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_that_is_the_output_folder(self):
+        exit_code, records = self.dump({'.': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database '.'", self.errors(records)[0])
+        self.assertIn('is not directly inside the output folder', self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_that_is_the_parent_folder(self):
+        exit_code, records = self.dump({'..': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database '..'", self.errors(records)[0])
+        self.assertIn('is not directly inside the output folder', self.errors(records)[0])
+
+    def test_dump_keeps_names_that_stay_in_the_database_folder(self):
+        exit_code, records = self.dump({'app': ['events.', '.lead', 'ok', 'x..y']})
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(self.errors(records), [])
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/.lead.metadata.json',
+                                          'dump/app/events..metadata.json',
+                                          'dump/app/ok.metadata.json', 'dump/app/x..y.metadata.json'])
+        metadata = self.make_tool().get_metadata(self.dump_dir)
+        self.assertEqual(sorted(metadata['app']), ['.lead', 'events.', 'ok', 'x..y'])
 
 
 if __name__ == '__main__':

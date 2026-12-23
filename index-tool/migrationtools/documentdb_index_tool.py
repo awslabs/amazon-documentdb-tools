@@ -26,7 +26,8 @@ import random
 
 from bson.json_util import JSONOptions, dumps, loads
 from pymongo import MongoClient
-from pymongo.errors import (ConnectionFailure, OperationFailure, ServerSelectionTimeoutError)
+from pymongo.errors import (ConnectionFailure, OperationFailure, ServerSelectionTimeoutError, WriteConcernError,
+                            WTimeoutError)
 from collections import OrderedDict
 
 alphabet = string.ascii_lowercase + string.digits 
@@ -132,6 +133,17 @@ class DocumentDbIndexTool(IndexToolConstants):
                 pass
             else:
                 raise
+
+    def _exit_if_path_part(self, name, message, *args):
+        for part in (os.sep, os.altsep, os.path.splitdrive(name)[0]):
+            if part and part in name:
+                logging.error(message, *args, part)
+                sys.exit(1)
+
+    def _exit_unless_directly_inside(self, path, folder, message, *args):
+        if os.path.dirname(os.path.abspath(path)) != os.path.abspath(folder):
+            logging.error(message, *args)
+            sys.exit(1)
 
     def _get_db_connection(self, uri):
         """Connect to instance, returning a connection"""
@@ -260,18 +272,27 @@ class DocumentDbIndexTool(IndexToolConstants):
                 if database_name in self.DATABASES_TO_SKIP:
                     continue
 
+                self._exit_if_path_part(
+                    database_name,
+                    "Cannot dump indexes of database %r: its name holds the path part %r",
+                    database_name)
                 database_path = os.path.join(output_dir, database_name)
+                self._exit_unless_directly_inside(
+                    database_path, output_dir,
+                    "Cannot dump indexes of database %r: its folder %s is not directly inside the output folder %s",
+                    database_name, database_path, output_dir)
 
                 if dry_run is not True:
                     self._mkdir_p(database_path)
 
+                database = connection[database_name]
+
                 # Write out each collection's stats in this database
-                for collection_name in connection[
-                        database_name].list_collection_names():
+                for collection_info in database.list_collections():
+                    collection_name = collection_info['name']
                     logging.debug("Collection: %s", collection_name)
                     collection_metadata = {}
-                    collection_metadata[self.OPTIONS] = connection[
-                        database_name][collection_name].options()
+                    collection_metadata[self.OPTIONS] = collection_info.get(self.OPTIONS, {})
                     if 'viewOn' in collection_metadata[self.OPTIONS]:
                         # views cannot have indexes, skip to next collection
                         logging.debug("  skipping, view not collection")
@@ -280,8 +301,30 @@ class DocumentDbIndexTool(IndexToolConstants):
                         # system objects, skip to next collection
                         logging.debug("  skipping, system object")
                         continue
-                    collection_indexes = connection[database_name][
-                        collection_name].list_indexes()
+                    self._exit_if_path_part(
+                        collection_name,
+                        "Cannot dump indexes of collection %r in database %r: its name holds the path part %r",
+                        collection_name, database_name)
+                    collection_metadata_filename = "{}.{}".format(
+                        collection_name, self.METADATA_FILE_SUFFIX_PATTERN)
+                    collection_metadata_filepath = os.path.join(
+                        database_path, collection_metadata_filename)
+                    self._exit_unless_directly_inside(
+                        collection_metadata_filepath, database_path,
+                        "Cannot dump indexes of collection %r in database %r: its metadata file %s is not "
+                        "directly inside the database folder %s",
+                        collection_name, database_name, collection_metadata_filepath, database_path)
+                    try:
+                        index_reply = database.command('listIndexes', collection_name)
+                    except OperationFailure as ofe:
+                        if ofe.code != 26:
+                            raise
+                        index_reply = {'cursor': {'id': 0, 'firstBatch': []}}
+                    collection_indexes = index_reply['cursor']['firstBatch']
+                    while index_reply['cursor']['id']:
+                        index_reply = database.command('getMore', index_reply['cursor']['id'],
+                                                       collection=collection_name)
+                        collection_indexes.extend(index_reply['cursor']['nextBatch'])
                     thisIndexes = []
                     for thisIndex in collection_indexes:
                         if "ns" not in thisIndex:
@@ -289,11 +332,6 @@ class DocumentDbIndexTool(IndexToolConstants):
                             thisIndex["ns"] = "{}.{}".format(database_name,collection_name)
                         thisIndexes.append(thisIndex)
                     collection_metadata[self.INDEXES] = thisIndexes
-
-                    collection_metadata_filename = "{}.{}".format(
-                        collection_name, self.METADATA_FILE_SUFFIX_PATTERN)
-                    collection_metadata_filepath = os.path.join(
-                        database_path, collection_metadata_filename)
 
                     if dry_run is True:
                         logging.info("\n%s.%s\n%s",
@@ -548,9 +586,21 @@ class DocumentDbIndexTool(IndexToolConstants):
                         else:
                             logging.debug("Adding index %s -> %s", keys_to_create,index_options)
                             database = connection[db_name]
-                            collection = database[collection_name]
+                            index_document = OrderedDict([(self.INDEX_KEY, OrderedDict(keys_to_create))])
+                            index_document.update(index_options)
+                            command_options = {}
+                            if not database.write_concern.is_server_default:
+                                command_options['writeConcern'] = database.write_concern.document
                             try:
-                                collection.create_index(keys_to_create,**index_options)
+                                reply = database.command('createIndexes', collection_name, indexes=[index_document],
+                                                         **command_options)
+                                if 'writeConcernError' in reply:
+                                    error = reply['writeConcernError']
+                                    if reply.get('errorLabels'):
+                                        error.update({'errorLabels': reply['errorLabels']})
+                                    if error.get('code') == 50 or ('errInfo' in error and error['errInfo'].get('wtimeout')):
+                                        raise WTimeoutError(error.get('errmsg'), error.get('code'), error)
+                                    raise WriteConcernError(error.get('errmsg'), error.get('code'), error)
                                 logging.info("%s.%s: added index: %s", db_name, collection_name, index_options[self.INDEX_NAME] )
                             except OperationFailure as ofe:
                                 if ofe.code == 100005 and ofe.details['errmsg'] == 'Too many collections, maximum allowed 100000':
