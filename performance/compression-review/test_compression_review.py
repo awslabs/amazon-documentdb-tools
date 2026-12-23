@@ -93,7 +93,7 @@ def run_review(collections, compressor, threshold=None):
     return params, rows
 
 
-class ThresholdTest(unittest.TestCase):
+class TestThreshold(unittest.TestCase):
     def test_lz4_documents_at_or_below_threshold_give_no_gain(self):
         docs = make_docs(10, 500)
         size = json_len(docs[0])
