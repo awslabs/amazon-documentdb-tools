@@ -133,6 +133,11 @@ class DocumentDbIndexTool(IndexToolConstants):
             else:
                 raise
 
+    def _exit_unless_directly_inside(self, path, folder, message, *args):
+        if os.path.dirname(os.path.abspath(path)) != os.path.abspath(folder):
+            logging.error(message, *args)
+            sys.exit(1)
+
     def _get_db_connection(self, uri):
         """Connect to instance, returning a connection"""
         logging.info("Connecting to instance using provided URI")
@@ -261,6 +266,10 @@ class DocumentDbIndexTool(IndexToolConstants):
                     continue
 
                 database_path = os.path.join(output_dir, database_name)
+                self._exit_unless_directly_inside(
+                    database_path, output_dir,
+                    "Cannot dump indexes of database %r: its folder %s is not directly inside the output folder %s",
+                    database_name, database_path, output_dir)
 
                 if dry_run is not True:
                     self._mkdir_p(database_path)
@@ -281,6 +290,15 @@ class DocumentDbIndexTool(IndexToolConstants):
                         # system objects, skip to next collection
                         logging.debug("  skipping, system object")
                         continue
+                    collection_metadata_filename = "{}.{}".format(
+                        collection_name, self.METADATA_FILE_SUFFIX_PATTERN)
+                    collection_metadata_filepath = os.path.join(
+                        database_path, collection_metadata_filename)
+                    self._exit_unless_directly_inside(
+                        collection_metadata_filepath, database_path,
+                        "Cannot dump indexes of collection %r in database %r: its metadata file %s is not "
+                        "directly inside the database folder %s",
+                        collection_name, database_name, collection_metadata_filepath, database_path)
                     try:
                         index_reply = database.command('listIndexes', collection_name)
                     except OperationFailure as ofe:
@@ -299,11 +317,6 @@ class DocumentDbIndexTool(IndexToolConstants):
                             thisIndex["ns"] = "{}.{}".format(database_name,collection_name)
                         thisIndexes.append(thisIndex)
                     collection_metadata[self.INDEXES] = thisIndexes
-
-                    collection_metadata_filename = "{}.{}".format(
-                        collection_name, self.METADATA_FILE_SUFFIX_PATTERN)
-                    collection_metadata_filepath = os.path.join(
-                        database_path, collection_metadata_filename)
 
                     if dry_run is True:
                         logging.info("\n%s.%s\n%s",

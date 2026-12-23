@@ -374,5 +374,83 @@ class TestDottedCollectionNamesIssue263(RunTestCase):
         self.assertEqual(sent, [None] * 2 * len(DOTTED_NAMES))
 
 
+class TestDumpPathSafetyIssue263(RunTestCase):
+
+    INDEXES = [{'v': 2, 'key': {'_id': 1}, 'name': '_id_'}]
+
+    def setUp(self):
+        super(TestDumpPathSafetyIssue263, self).setUp()
+        self.root = self.make_temp_dir()
+        self.dump_dir = os.path.join(self.root, 'dump')
+        os.mkdir(self.dump_dir)
+
+    def dump(self, collections, folders=(), **arg_overrides):
+        for folder in folders:
+            os.makedirs(os.path.join(self.dump_dir, folder))
+        stub = ServerStub({db: {name: self.INDEXES for name in names} for db, names in collections.items()})
+        with stub.patched() as client:
+            return self.run_tool(client, dump_indexes=True, **arg_overrides)
+
+    def entries(self):
+        return sorted(os.path.relpath(os.path.join(dirpath, name), self.root)
+                      for dirpath, dirnames, filenames in os.walk(self.root)
+                      for name in dirnames + filenames)
+
+    @staticmethod
+    def errors(records):
+        return [record.getMessage() for record in records if record.levelname == 'ERROR']
+
+    def test_dump_refuses_a_collection_name_that_leaves_the_database_folder(self):
+        exit_code, records = self.dump({'app': ['ok', 'x/../../escape']}, folders=['app/x'])
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json', 'dump/app/x'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'x/../../escape' in database 'app'", self.errors(records)[0])
+
+    def test_dump_refuses_an_absolute_collection_name(self):
+        exit_code, records = self.dump({'app': ['ok', os.path.join(self.root, 'escape')]})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/ok.metadata.json'])
+        self.assertEqual(len(self.errors(records)), 1)
+
+    def test_dump_refuses_a_collection_name_with_a_folder(self):
+        exit_code, records = self.dump({'app': ['a/b']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump', 'dump/app'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'a/b' in database 'app'", self.errors(records)[0])
+
+    def test_dump_refuses_a_database_name_that_leaves_the_output_folder(self):
+        exit_code, records = self.dump({'x/../../escape': ['ok']})
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("database 'x/../../escape'", self.errors(records)[0])
+
+    def test_dry_run_refuses_before_printing(self):
+        exit_code, records = self.dump({'app': ['x/../../escape']}, dry_run=True)
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(self.entries(), ['dump'])
+        self.assertEqual([record.getMessage() for record in records
+                          if 'escape' in record.getMessage() and record.levelname != 'ERROR'], [])
+        self.assertEqual(len(self.errors(records)), 1)
+        self.assertIn("collection 'x/../../escape' in database 'app'", self.errors(records)[0])
+
+    def test_dump_keeps_names_that_stay_in_the_database_folder(self):
+        exit_code, records = self.dump({'app': ['events.', 'ok', 'x..y']})
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(self.errors(records), [])
+        self.assertEqual(self.entries(), ['dump', 'dump/app', 'dump/app/events..metadata.json',
+                                          'dump/app/ok.metadata.json', 'dump/app/x..y.metadata.json'])
+        metadata = self.make_tool().get_metadata(self.dump_dir)
+        self.assertEqual(sorted(metadata['app']), ['events.', 'ok', 'x..y'])
+
+
 if __name__ == '__main__':
     unittest.main()
