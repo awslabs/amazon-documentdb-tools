@@ -150,9 +150,6 @@ class ServerStub(object):
         return iter([{'name': name, 'type': 'collection', 'options': {}}
                      for name in self.collections[database.name]])
 
-    def list_collection_names(self, database, **kwargs):
-        return [info['name'] for info in self.list_collections(database)]
-
     def created(self):
         return sorted((db, collection, index['name'])
                       for (db, command, collection, kwargs) in self.commands if command == 'createIndexes'
@@ -164,9 +161,7 @@ class ServerStub(object):
         try:
             with mock.patch.object(Database, 'command', autospec=True, side_effect=self.command), \
                     mock.patch.object(Database, 'list_collections', autospec=True,
-                                      side_effect=self.list_collections), \
-                    mock.patch.object(Database, 'list_collection_names', autospec=True,
-                                      side_effect=self.list_collection_names):
+                                      side_effect=self.list_collections):
                 yield client
         finally:
             client.close()
