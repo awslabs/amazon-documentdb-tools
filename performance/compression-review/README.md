@@ -98,7 +98,7 @@ For each collection, the tool:
 
 1. Reads the collection's statistics with `collStats` (document count, sizes, and current compression settings).
 2. For dictionary compressors (names ending in `-dict`), builds a compression dictionary (4 KB by default) from randomly sampled documents (100 by default). This mirrors Amazon DocumentDB, which trains a dictionary for each collection. Collections with fewer than 100 documents are compressed without a dictionary, because Amazon DocumentDB doesn't train one until a collection has at least 100 documents.
-3. Picks 1,000 random documents (or all of them, for smaller collections), converts each one to JSON text, and compresses each document separately.
+3. Picks 1,000 random documents (or all of them, for smaller collections), converts each one to JSON text, and compresses each document separately. A document at or below the compression threshold (see `--threshold`) counts at its full size, because Amazon DocumentDB doesn't compress it.
 4. Compares the average original document size with the average compressed size, and writes one row to the CSV file.
 
 The tool skips:
@@ -119,6 +119,7 @@ Sampling 1,000 documents per collection gives a good estimate for most workloads
 | `--sample-size <n>` | `1000` | Number of documents to sample in each collection. |
 | `--dictionary-sample-size <n>` | `100` | Number of documents used to train the dictionary for `-dict` compressors. |
 | `--dictionary-size <bytes>` | `4096` | Size of the dictionary for `-dict` compressors. |
+| `--threshold <bytes>` | `2032` for `lz4` compressors, `128` for `zstd` compressors, none for the others | Compression threshold. A sampled document at or below it counts at its full size, as in Amazon DocumentDB. Set it to the threshold of your collection if you changed it. Must be 0 or greater. |
 | `--skip-python-version-check` | | Run on Python versions older than 3.7. This is not supported. |
 
 ### Compressors
@@ -148,12 +149,14 @@ python3 compression-review.py --uri "<uri>" --server-alias prod-cluster --compre
 Each CSV file starts with the settings used for the run, then a blank line, then one row per collection:
 
 ```
-compressor,docsSampled,dictDocsSampled,dictBytes
-zstd-3-dict,1000,100,4096
+compressor,docsSampled,dictDocsSampled,dictBytes,threshold
+zstd-3-dict,1000,100,4096,128
 
-dbName,collName,numDocs,avgDocSize,sizeGB,storageGB,existingCompRatio,compEnabled,minSample,maxSample,avgSample,minComp,maxComp,avgComp,projectedCompRatio,exceptions,compTime(ms)
-shop,orders,5000,449,0.0021,0.0008,2.7856,,440,452,449,22,125,113,3.9735,0,2.6814
+dbName,collName,numDocs,avgDocSize,sizeGB,storageGB,existingCompRatio,compEnabled,minSample,maxSample,avgSample,minComp,maxComp,avgComp,projectedCompRatio,exceptions,compTime(ms),pctAboveThreshold
+shop,orders,5000,449,0.0021,0.0008,2.7856,,440,452,449,22,125,113,3.9735,0,2.6814,100.00
 ```
+
+The `threshold` setting is the compression threshold used for the run, or `none` for compressors that Amazon DocumentDB doesn't use.
 
 In this example, the `orders` collection has an average document size of 449 bytes, which compresses to an average of 113 bytes, so `projectedCompRatio` is 449 / 113 = 3.97.
 
@@ -171,10 +174,11 @@ Because of the settings at the top, the file won't import cleanly as a single ta
 | `existingCompRatio` | `sizeGB` divided by `storageGB`: the compression the collection already gets. On MongoDB this reflects WiredTiger storage compression, so it isn't directly comparable to Amazon DocumentDB. Small collections can show very large or very small values, because storage is allocated in blocks. |
 | `compEnabled` | The compression the collection already uses, as reported by the server. See [The compEnabled column](#the-compenabled-column). |
 | `minSample`, `maxSample`, `avgSample` | Smallest, largest, and average size in bytes of the sampled documents, measured as JSON text. |
-| `minComp`, `maxComp`, `avgComp` | Smallest, largest, and average size in bytes of the sampled documents after compression. |
+| `minComp`, `maxComp`, `avgComp` | Smallest, largest, and average size in bytes of the sampled documents after compression. A document at or below the compression threshold counts at its full size. |
 | `projectedCompRatio` | `avgDocSize` divided by `avgComp`. The estimated compressibility of the collection. |
 | `exceptions` | `1` if an error stopped sampling for this collection early (the row then covers only the documents read before the error), otherwise `0`. |
 | `compTime(ms)` | Total time spent compressing the sampled documents, in milliseconds. Use it to compare the CPU cost of compressors. |
+| `pctAboveThreshold` | Percent of the sampled documents larger than the compression threshold. Only these documents count at their compressed size. With no threshold, the value is `100.00`. |
 
 ### The compEnabled column
 
@@ -194,7 +198,7 @@ Because of the settings at the top, the file won't import cleanly as a single ta
 ### Next steps
 
 - Compare compressors by running the tool with each one and comparing `projectedCompRatio` for the same collection. A higher ratio saves more storage. Compare `compTime(ms)` to see the CPU cost.
-- Amazon DocumentDB only compresses documents larger than the collection's compression threshold. The default threshold is 2,032 bytes for LZ4 and 128 bytes for Zstd, and you can set it anywhere from 128 to 8,000 bytes. If most of a collection's documents are smaller than the threshold (see `avgDocSize`), the collection will see little benefit unless you lower the threshold.
+- Amazon DocumentDB only compresses documents larger than the collection's compression threshold. The default threshold is 2,032 bytes for LZ4 and 128 bytes for Zstd, and you can set it anywhere from 128 to 8,000 bytes. The tool applies the same rule: in `minComp`, `maxComp`, `avgComp`, and `projectedCompRatio`, a sampled document at or below the threshold counts at its full size. By default the tool uses 2,032 bytes for the `lz4` compressors and 128 bytes for the `zstd` compressors; the other compressors have no threshold. If you changed the threshold of a collection (see `compEnabled`), pass the same value with `--threshold`. `pctAboveThreshold` shows how many sampled documents are larger than the threshold. If it's low, the collection will see little benefit unless you lower the threshold.
 - To turn on compression, see [Managing collection-level document compression](https://docs.aws.amazon.com/documentdb/latest/developerguide/doc-compression.html) (LZ4) or [Managing dictionary-based compression](https://docs.aws.amazon.com/documentdb/latest/developerguide/dict-compression.html) (Zstd).
 - Turning on compression for an existing collection only affects documents inserted or updated afterward. Existing documents stay uncompressed until they're rewritten.
 
