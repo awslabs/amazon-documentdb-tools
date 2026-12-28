@@ -55,7 +55,7 @@ from urllib.parse import quote
 from requests.auth import HTTPDigestAuth
 import requests
 
-__version__ = "2.10.1"
+__version__ = "2.10.2"
 
 # Runtime logger -- writes to runtime.log in output directory
 _runtime_log = None
@@ -556,6 +556,38 @@ def period_to_start(period):
     return start.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Databases that never hold application data. `admin` is not in this list: a
+# user with readWriteAnyDatabase may keep application collections there, so it
+# is read like any other database and only its system.* collections are skipped.
+_SYSTEM_DATABASES = ("local", "config")
+
+
+def _is_user_database(name):
+    return name not in _SYSTEM_DATABASES
+
+
+def _is_user_collection(name):
+    return not name.startswith("system.")
+
+
+def _discover_user_namespaces(client):
+    """Every "<db>.<coll>" on the server outside local/config and system.* collections."""
+    found = []
+    for dbn in client.list_database_names():
+        if not _is_user_database(dbn):
+            continue
+        for cn in client[dbn].list_collection_names():
+            if _is_user_collection(cn):
+                found.append(f"{dbn}.{cn}")
+    return found
+
+
+def _is_user_namespace(ns):
+    """True for "<db>.<coll>" outside local/config and outside system.* collections."""
+    db_name, _, coll_name = ns.partition(".")
+    return _is_user_database(db_name) and _is_user_collection(coll_name)
+
+
 _MONGO_URI = None  # Set by main() when --uri is provided
 _URI_CLUSTER_NAME = None  # Resolved cluster name matching --uri
 # Atlas cluster shape resolved during preflight. Read from the Atlas Admin API,
@@ -1027,13 +1059,7 @@ def _collect_collstats_single_node(client, namespaces, shard_name=None):
 
     # Discover namespaces directly from this node (may have different collections per shard)
     try:
-        node_ns = []
-        for dbn in client.list_database_names():
-            if dbn in ("admin", "local", "config"):
-                continue
-            for cn in client[dbn].list_collection_names():
-                if not cn.startswith("system."):
-                    node_ns.append(f"{dbn}.{cn}")
+        node_ns = _discover_user_namespaces(client)
         if node_ns:
             # Merge: node-discovered namespaces + caller-provided, dedup
             namespaces = list(dict.fromkeys(node_ns + list(namespaces)))
@@ -1247,14 +1273,9 @@ def _collect_collstats_via_mongos_sharded(mongos_client, namespaces, output_dir,
 
     # Discover additional namespaces via mongos (list_databases + list_collection_names route to shards)
     try:
-        for dbn in mongos_client.list_database_names():
-            if dbn in ("admin", "local", "config"):
-                continue
-            for cn in mongos_client[dbn].list_collection_names():
-                if not cn.startswith("system."):
-                    ns = f"{dbn}.{cn}"
-                    if ns not in namespaces:
-                        namespaces.append(ns)
+        for ns in _discover_user_namespaces(mongos_client):
+            if ns not in namespaces:
+                namespaces.append(ns)
     except Exception:
         pass
 
@@ -2002,7 +2023,7 @@ def collect_metrics(client, granularity, period, output_dir, cached_cs=None):
             if dbs:
                 for db in dbs.get("results", []):
                     dbname = db["databaseName"]
-                    if dbname in ("admin", "local", "config"):
+                    if not _is_user_database(dbname):
                         continue
                     data = client.get(
                         f"/processes/{host_port}/databases/{dbname}/measurements",
@@ -2054,7 +2075,7 @@ def collect_metrics(client, granularity, period, output_dir, cached_cs=None):
                 api_version="2024-08-05",
             )
             namespaces = ns_data.get("rankedNamespaces", []) if ns_data else []
-            namespaces = [ns for ns in namespaces if not ns.startswith(("admin.", "local.", "config."))]
+            namespaces = [ns for ns in namespaces if _is_user_namespace(ns)]
 
             # When --uri is provided, also discover namespaces directly from the database.
             # Atlas API namespace cache can be stale after cluster recreation.
@@ -2063,13 +2084,7 @@ def collect_metrics(client, granularity, period, output_dir, cached_cs=None):
                     import pymongo
                     mc = pymongo.MongoClient(host=_MONGO_URI, serverSelectionTimeoutMS=5000)
                     mc.admin.command("ping")
-                    uri_ns = []
-                    for dbn in mc.list_database_names():
-                        if dbn in ("admin", "local", "config"):
-                            continue
-                        for cn in mc[dbn].list_collection_names():
-                            if not cn.startswith("system."):
-                                uri_ns.append(f"{dbn}.{cn}")
+                    uri_ns = _discover_user_namespaces(mc)
                     mc.close()
                     if uri_ns:
                         merged = list(dict.fromkeys(uri_ns + namespaces))  # uri first, dedup
@@ -2860,12 +2875,12 @@ def generate_sizing_csv(uri, collstats, all_metrics, pct, output_dir):
             'Compression_Ratio'
         ])
 
-        db_list = client.admin.command("listDatabases", nameOnly=True, filter={"name": {"$nin": ["admin", "config", "local"]}})
+        db_list = client.admin.command("listDatabases", nameOnly=True, filter={"name": {"$nin": list(_SYSTEM_DATABASES)}})
         for db_info in db_list.get("databases", []):
             db_name = db_info["name"]
             db = client[db_name]
             for coll_name in db.list_collection_names(filter={"type": "collection"}):
-                if coll_name.startswith("system."):
+                if not _is_user_collection(coll_name):
                     continue
                 try:
                     stats = db.command("collStats", coll_name)
@@ -4405,11 +4420,27 @@ def _short_error(e):
 
 
 def _ec2_db_totals(client):
-    """Sum of dbStats over user databases (excludes admin, local, config)."""
+    """Sum of dbStats over user databases (excludes local and config)."""
     tot = {"data_size": 0, "storage_size": 0, "index_size": 0}
     try:
         for name in client.list_database_names():
-            if name in ("admin", "local", "config"):
+            if not _is_user_database(name):
+                continue
+            if name == "admin":
+                # dbStats for admin would also count its system.* collections
+                # (users, roles, version), so sum the user collections only.
+                for cn in client[name].list_collection_names(filter={"type": "collection"}):
+                    if not _is_user_collection(cn):
+                        continue
+                    try:
+                        st = client[name].command("collStats", cn)
+                    except Exception as e:
+                        # One failing collection must not drop every total.
+                        _log(f"collStats failed for admin.{cn}, skipped: {e}", "warning")
+                        continue
+                    tot["data_size"] += st.get("size", 0) or 0
+                    tot["storage_size"] += st.get("storageSize", 0) or 0
+                    tot["index_size"] += st.get("totalIndexSize", 0) or 0
                 continue
             st = client[name].command("dbStats")
             tot["data_size"] += st.get("dataSize", 0) or 0
@@ -4579,7 +4610,7 @@ def _ec2_build_report_inputs(cluster, ctx, cw, sampling, db_totals, unsampled=No
                            "a short sample, not a multi-day percentile. Raise --samples for variance."),
             },
             "Storage": {
-                "source": "dbStats summed over user databases",
+                "source": "dbStats (collStats for `admin`) summed over user databases",
                 "detail": "dbStats at collection time, summed over user databases.",
             },
         },
@@ -4618,7 +4649,7 @@ def _onp_report_extra(snaps, unsampled, ctx):
                 "detail": "no host-metric source for --source onp; disk IOPS and latency are not collected.",
             },
             "Storage": {
-                "source": "dbStats summed over user databases",
+                "source": "dbStats (collStats for `admin`) summed over user databases",
                 "detail": "dbStats at collection time, summed over user databases.",
             },
         },
@@ -4852,7 +4883,7 @@ def _ec2_collect_profiler_data(client):
 
         try:
             db_names = [d for d in client.list_database_names()
-                        if d not in ("admin", "local", "config")]
+                        if _is_user_database(d)]
         except Exception as e:
             _log(f"list_database_names failed: {e}", "warning")
             return result
@@ -5337,6 +5368,11 @@ def _append_index_compat_to_summary(cluster_dir, target_version=None, max_rows=5
     return written
 
 
+# index-tool's DATABASES_TO_SKIP also holds admin. Until index-tool reads admin,
+# the compat step keeps the same guard and reports admin collections as not checked.
+_INDEX_TOOL_SKIPPED_DATABASES = ("admin", "config", "local")
+
+
 def _user_database_names(uri):
     import pymongo
     client = pymongo.MongoClient(host=uri, appname="metrics-collector-index-compat",
@@ -5344,7 +5380,7 @@ def _user_database_names(uri):
     try:
         reply = client.admin.command(
             "listDatabases", nameOnly=True,
-            filter={"name": {"$nin": ["admin", "config", "local"]}})
+            filter={"name": {"$nin": list(_INDEX_TOOL_SKIPPED_DATABASES)}})
     finally:
         client.close()
     return [d["name"] for d in reply.get("databases", [])]
@@ -5412,10 +5448,12 @@ def _write_index_compat_report(issues, dumped, cluster_dir, target_version, sour
     # non-zero exit. Exit status alone therefore cannot establish coverage.
     expected = _collected_namespaces(cluster_dir)
     if expected is None:
-        complete, missing = None, []
+        complete, missing, not_checked = None, [], []
         note = "collstats.json unavailable; coverage was not verified."
     else:
-        missing = sorted(set(expected) - set(dumped))
+        absent = sorted(set(expected) - set(dumped))
+        not_checked = [ns for ns in absent if ns.split(".", 1)[0] in _INDEX_TOOL_SKIPPED_DATABASES]
+        missing = [ns for ns in absent if ns not in not_checked]
         complete = not missing
         note = ("Index dump covered every namespace collStats observed."
                 if complete else
@@ -5423,6 +5461,11 @@ def _write_index_compat_report(issues, dumped, cluster_dir, target_version, sour
                 "The most likely cause is that the connecting user lacks "
                 "cluster-wide listDatabases, so the server returned only the "
                 "databases it is authorized on. Findings below are INCOMPLETE.")
+        if not_checked:
+            note += (" Not checked: index-tool skips the admin database, so the "
+                     "indexes of these admin collections were not checked: "
+                     + ", ".join(not_checked[:200])
+                     + (" (list truncated)" if len(not_checked) > 200 else "") + ".")
 
     report = {
         "target_version": target_version,
@@ -5436,6 +5479,7 @@ def _write_index_compat_report(issues, dumped, cluster_dir, target_version, sour
             "namespaces_expected": None if expected is None else len(expected),
             "missing_from_dump": missing[:200],
             "missing_truncated": len(missing) > 200,
+            "not_checked_admin_namespaces": not_checked[:200],
             "note": note,
         },
         "findings": flat,
@@ -5767,12 +5811,7 @@ def _ec2_collect_pipeline(args, ctx):
     #    Must discover namespaces first — the shared collector early-exits on empty list.
     namespaces = []
     try:
-        for dbn in client.list_database_names():
-            if dbn in ("admin", "local", "config"):
-                continue
-            for cn in client[dbn].list_collection_names():
-                if not cn.startswith("system."):
-                    namespaces.append(f"{dbn}.{cn}")
+        namespaces = _discover_user_namespaces(client)
         _log(f"discovered {len(namespaces)} namespaces for collstats: {namespaces[:10]}"
              f"{' (...)' if len(namespaces) > 10 else ''}")
     except Exception as e:
