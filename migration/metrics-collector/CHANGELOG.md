@@ -2,6 +2,22 @@
 
 All notable changes to metrics_collector.py are documented here.
 
+## [2.10.2] - 2026-12-28
+
+### Fixed - application collections in the `admin` database (#267)
+
+- The collector skipped `admin` together with `local` and `config`, so
+  application collections kept in `admin` (allowed by `readWriteAnyDatabase`)
+  were missing from collection lists, sizes, index counts, the profiler output
+  and `cost-estimator.csv`, without any warning.
+- Every path (single node, mongos, Atlas, `--source ec2`, `--source onp`) now
+  skips `local` and `config` only, and reads `admin` without its `system.*`
+  collections.
+- Index compat: index-tool still skips `admin`, so the compat step keeps the
+  same guard. `index_compat.json` coverage lists the `admin` collections as
+  `not_checked_admin_namespaces` and names them in its note; they no longer
+  mark the dump incomplete.
+
 ## [2.10.1] — 2026-12-19
 
 ### Fixed — index compat scan on a cluster with no user collections
