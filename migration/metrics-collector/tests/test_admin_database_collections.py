@@ -127,6 +127,21 @@ def test_ec2_db_totals_counts_admin_user_collections_only(client):
         "index_size": 8192 + 4096}
 
 
+def test_ec2_db_totals_survives_failed_admin_collstats(client, monkeypatch):
+    original = client.admin.command
+
+    def failing(name, *args, **kwargs):
+        if name == "collStats" and args and args[0] == "orders":
+            raise pymongo.errors.OperationFailure("collStats failed")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(client.admin, "command", failing)
+    totals = mc._ec2_db_totals(client)
+    # admin.orders is skipped; the app database still contributes its dbStats.
+    assert totals is not None
+    assert totals == {"data_size": 1000, "storage_size": 2000, "index_size": 4096}
+
+
 def test_profiler_checks_admin_not_local_or_config(client):
     mc._ec2_collect_profiler_data(client)
     assert {db for db, cmd in client.commands if cmd == "profile"} == {"admin", "app"}

@@ -4432,7 +4432,12 @@ def _ec2_db_totals(client):
                 for cn in client[name].list_collection_names(filter={"type": "collection"}):
                     if not _is_user_collection(cn):
                         continue
-                    st = client[name].command("collStats", cn)
+                    try:
+                        st = client[name].command("collStats", cn)
+                    except Exception as e:
+                        # One failing collection must not drop every total.
+                        _log(f"collStats failed for admin.{cn}, skipped: {e}", "warning")
+                        continue
                     tot["data_size"] += st.get("size", 0) or 0
                     tot["storage_size"] += st.get("storageSize", 0) or 0
                     tot["index_size"] += st.get("totalIndexSize", 0) or 0
@@ -4605,7 +4610,7 @@ def _ec2_build_report_inputs(cluster, ctx, cw, sampling, db_totals, unsampled=No
                            "a short sample, not a multi-day percentile. Raise --samples for variance."),
             },
             "Storage": {
-                "source": "dbStats summed over user databases",
+                "source": "dbStats (collStats for `admin`) summed over user databases",
                 "detail": "dbStats at collection time, summed over user databases.",
             },
         },
@@ -4644,7 +4649,7 @@ def _onp_report_extra(snaps, unsampled, ctx):
                 "detail": "no host-metric source for --source onp; disk IOPS and latency are not collected.",
             },
             "Storage": {
-                "source": "dbStats summed over user databases",
+                "source": "dbStats (collStats for `admin`) summed over user databases",
                 "detail": "dbStats at collection time, summed over user databases.",
             },
         },
